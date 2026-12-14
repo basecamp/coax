@@ -41,9 +41,10 @@ module Coax
     end
   end
 
-  # Opt-in parallel Ruby Ractor worker pool sharing a single frozen C11 Coax::Native::Reactor.
+  # Opt-in parallel Ruby 4+ Ractor worker pool using `Ractor::Port` and a single
+  # shared frozen C11 Coax::Native::Reactor.
   # Shards by `conn_id % size` to preserve strict FIFO ordering per client while running
-  # CPU-bound `ractor_safe!` channel actions across all CPU cores without GVL contention.
+  # CPU-bound `ractor_safe!` channel actions across CPU cores without GVL contention.
   class RactorPool
     attr_reader :size
 
@@ -51,6 +52,7 @@ module Coax
       @reactor = Ractor.make_shareable(reactor)
       @size = size
       @ractors = []
+      @inboxes = []
       @running = false
     end
 
@@ -58,15 +60,20 @@ module Coax
       return self if @running
       @running = true
 
+      ready_port = Ractor::Port.new
       @size.times do |idx|
-        @ractors << Ractor.new(@reactor, idx, name: "coax-ractor-#{idx}") do |shared_reactor, _worker_idx|
+        ractor = Ractor.new(@reactor, ready_port, idx, name: "coax-ractor-#{idx}") do |shared_reactor, rp, _worker_idx|
+          inbox = Ractor::Port.new
+          rp.send(inbox)
+
+          class_cache = {}
           loop do
-            job = Ractor.receive
+            job = inbox.receive
             break if job == :shutdown
 
             conn_id, class_name, identifier, data_json, identifiers = job
             begin
-              klass = Object.const_get(class_name)
+              klass = (class_cache[class_name] ||= Object.const_get(class_name))
               params = JSON.parse(identifier)
               data = JSON.parse(data_json)
               next unless data.is_a?(Hash)
@@ -88,14 +95,15 @@ module Coax
           end
           :stopped
         end
+        @ractors << ractor
+        @inboxes << ready_port.receive
       end
       self
     end
 
     def dispatch(conn_id, class_name, identifier, data_json, identifiers)
-      return false unless @running && !@ractors.empty?
-      target = @ractors[conn_id % @ractors.size]
-      # Copy-safe payload across Ractor boundary
+      return false unless @running && !@inboxes.empty?
+      target = @inboxes[conn_id % @inboxes.size]
       safe_ids = {}
       identifiers.each do |k, v|
         safe_ids[k] = v if v.nil? || v.is_a?(Integer) || v.is_a?(Float) || v.is_a?(String) || v.is_a?(Symbol) || v == true || v == false
@@ -107,13 +115,14 @@ module Coax
     def stop
       return unless @running
       @running = false
-      @ractors.each do |r|
-        r.send(:shutdown) rescue nil
+      @inboxes.each do |port|
+        port.send(:shutdown) rescue nil
       end
       @ractors.each do |r|
-        r.take rescue nil
+        r.join rescue nil
       end
       @ractors.clear
+      @inboxes.clear
     end
   end
 end

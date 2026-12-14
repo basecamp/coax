@@ -86,14 +86,14 @@ class CryptoChannel < ApplicationCable::Channel
 end
 ```
 
-**Ractor RPC Benchmark (`WORKERS=8 ruby bench/ractor_vs_threads.rb`, 32 clients, 512 SHA-256 signing RPCs):**
+**Ractor RPC Benchmark (`WORKERS=8 ruby bench/ractor_vs_threads.rb` on Ruby 4.0.10, 32 clients, 512 SHA-256 signing RPCs):**
 
 | Mode | Total Time | RPC Throughput | Speedup |
 |---|---:|---:|---:|
-| Coax Threads (8 threads, 1 GVL) | 1,206.2 ms | 424 RPC/s | 1.00x |
-| **Coax Ractors (8 parallel Ractors)** | **324.4 ms** | **1,578 RPC/s** | **3.72x faster** |
+| Coax Threads (8 threads, 1 GVL) | 1,149.3 ms | 445 RPC/s | 1.00x |
+| **Coax Ractors (8 parallel Ractors via `Ractor::Port`)** | **171.9 ms** | **2,978 RPC/s** | **6.68x faster** |
 
-*Note on Ruby 3.4: C-backed Ractor-safe work (`Digest`, `OpenSSL`, `Zlib`, Coax C reactor calls) scales across cores today. Pure Ruby bytecode loops still hit Ruby 3.4's internal VM lock across Ractors and will gain additional speedup as Ruby 3.5/4.0 removes Ractor VM-lock contention.*
+*(Pure-Ruby compute like recursive `fib(33)` across 8 Ractors also scales **5.74x faster** on Ruby 4.0.10.)*
 
 ## Benchmark: Plain Ruby vs. Coax
 
