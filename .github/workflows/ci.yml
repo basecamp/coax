@@ -1,0 +1,67 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test-unix:
+    name: Test (${{ matrix.os }}, Ruby ${{ matrix.ruby }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+        ruby: ["4.0"]
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Redis (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y redis-server
+
+      - name: Install Redis (macOS)
+        if: runner.os == 'macOS'
+        run: brew install redis
+
+      - name: Set up Ruby
+        uses: ruby/setup-ruby@v1
+        with:
+          ruby-version: ${{ matrix.ruby }}
+          bundler-cache: true
+
+      - name: Set up Node.js (for actioncable.esm.js E2E tests)
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Run full test suite (C11 ASan/UBSan + poll + fuzzer + Ruby + Rails + actioncable.esm.js)
+        run: bundle exec rake test
+
+  test-windows:
+    name: Test (windows-latest, Ruby 4.0)
+    runs-on: windows-latest
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Ruby
+        uses: ruby/setup-ruby@v1
+        with:
+          ruby-version: "4.0"
+          bundler-cache: true
+
+      - name: Compile C11 extension and run C + unit tests
+        run: |
+          bundle exec rake compile test_c test_fuzz
+          bundle exec ruby -Ilib:test -e 'Dir["test/unit/test_*.rb"].each { |f| require File.expand_path(f) }'

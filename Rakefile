@@ -1,6 +1,36 @@
 # frozen_string_literal: true
 
 require "rake/testtask"
+require "rbconfig"
+
+def coax_host_os
+  RbConfig::CONFIG["host_os"]
+end
+
+def coax_windows?
+  coax_host_os =~ /mswin|mingw|cygwin/
+end
+
+def coax_c_sources(backend_file)
+  %w[
+    ext/coax/platform.c
+    ext/coax/buf.c
+    ext/coax/ws.c
+    ext/coax/conn.c
+    ext/coax/pubsub.c
+    ext/coax/stampede.c
+    ext/coax/reactor.c
+  ] + [backend_file]
+end
+
+def coax_c_flags
+  base = "-std=c11 -O1 -g -Wall -Wextra -Werror -Iext/coax"
+  if coax_windows?
+    "#{base} -lws2_32"
+  else
+    "#{base} -fsanitize=address,undefined -pthread"
+  end
+end
 
 desc "Compile the C11 native extension"
 task :compile do
@@ -15,43 +45,50 @@ task :compile do
   end
 end
 
-desc "Clean compiled extension artifacts"
+desc "Clean compiled extension and test artifacts"
 task :clean do
   Dir.chdir("ext/coax") do
     sh "make clean" if File.exist?("Makefile")
     rm_f %w[Makefile mkmf.log coax_ext.so coax_ext.bundle coax_ext.dll]
   end
   rm_f Dir.glob("lib/coax/coax_ext.{so,bundle,dll}")
-  rm_f "test/c/test_coax"
+  rm_f %w[test/c/test_coax test/c/test_coax.exe test/c/test_coax_poll test/c/fuzz_ws test/c/fuzz_ws.exe]
 end
 
-desc "Run standalone C tests with ASan and UBSan"
+desc "Run C11 extension unit tests (native backend, ASan + UBSan)"
 task :test_c do
   cc = ENV["CC"] || "cc"
-  c_files = %w[
-    ext/coax/platform.c
-    ext/coax/buf.c
-    ext/coax/ws.c
-    ext/coax/conn.c
-    ext/coax/pubsub.c
-    ext/coax/stampede.c
-    ext/coax/reactor.c
-    test/c/test_coax.c
-  ].select { |f| File.exist?(f) }
-
   backend =
-    if RUBY_PLATFORM.include?("linux")
+    if coax_host_os =~ /linux/
       "ext/coax/reactor_epoll.c"
-    elsif RUBY_PLATFORM =~ /darwin|freebsd|openbsd|netbsd|dragonfly/
+    elsif coax_host_os =~ /darwin|freebsd|openbsd|netbsd|dragonfly/
       "ext/coax/reactor_kqueue.c"
     else
       "ext/coax/reactor_poll.c"
     end
-  c_files << backend if File.exist?(backend)
 
-  flags = "-std=c11 -O1 -g -Wall -Wextra -Werror -fsanitize=address,undefined -Iext/coax -pthread"
-  sh "#{cc} #{flags} #{c_files.join(' ')} -o test/c/test_coax"
-  sh "./test/c/test_coax"
+  bin = coax_windows? ? "test/c/test_coax.exe" : "test/c/test_coax"
+  srcs = (coax_c_sources(backend) + ["test/c/test_coax.c"]).join(" ")
+  sh "#{cc} #{coax_c_flags} #{srcs} -o #{bin}"
+  sh(coax_windows? ? bin : "./#{bin}")
+end
+
+desc "Run C11 extension unit tests against portable poll backend (ASan + UBSan)"
+task :test_c_poll do
+  next if coax_windows? # Windows already tests reactor_poll.c in :test_c
+  cc = ENV["CC"] || "cc"
+  srcs = (coax_c_sources("ext/coax/reactor_poll.c") + ["test/c/test_coax.c"]).join(" ")
+  sh "#{cc} -DCOAX_BACKEND_POLL=1 #{coax_c_flags} #{srcs} -o test/c/test_coax_poll"
+  sh "./test/c/test_coax_poll"
+end
+
+desc "Run WebSocket parser fuzzer (200,000 mutated inputs under ASan + UBSan)"
+task :test_fuzz do
+  cc = ENV["CC"] || "cc"
+  bin = coax_windows? ? "test/c/fuzz_ws.exe" : "test/c/fuzz_ws"
+  srcs = %w[ext/coax/platform.c ext/coax/buf.c ext/coax/ws.c test/c/fuzz_ws.c].join(" ")
+  sh "#{cc} #{coax_c_flags} #{srcs} -o #{bin}"
+  sh(coax_windows? ? bin : "./#{bin}")
 end
 
 Rake::TestTask.new(:test_ruby) do |t|
@@ -59,5 +96,7 @@ Rake::TestTask.new(:test_ruby) do |t|
   t.test_files = FileList["test/unit/test_*.rb", "test/integration/test_*.rb"]
 end
 
-task test: [:compile, :test_c, :test_ruby]
+desc "Run all C11 extension, portable poll, fuzzer, Ruby unit, Rails integration, and JS E2E tests"
+task test: [:compile, :test_c, :test_c_poll, :test_fuzz, :test_ruby]
+
 task default: :test
