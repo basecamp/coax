@@ -60,20 +60,20 @@ end
 
 ## Benchmark: Plain Ruby vs. Coax
 
-Measured on Ruby 3.4 (x86_64 Linux) via `CLIENTS=2000 BROADCASTS=50 ruby bench/compare_ruby_vs_coax.rb` — 2,000 concurrent loopback TCP WebSocket clients subscribed to a shared room, 50 broadcasts (**100,000 end-to-end WebSocket deliveries**), with server and client driver in isolated processes so `VmRSS` reflects server-side memory only:
+Measured on Ruby 3.4 (x86_64 Linux) via `CLIENTS=10000 BROADCASTS=20 ruby bench/compare_ruby_vs_coax.rb` — **10,000 concurrent loopback TCP WebSocket clients** subscribed to a shared room, 20 broadcasts (**200,000 end-to-end WebSocket deliveries**), with server and client driver in isolated processes so `VmRSS` reflects server-side memory only:
 
 | Metric | Plain Ruby (minimal) | Coax (C11 + Hibernation) | Improvement |
 |---|---:|---:|---:|
-| **Server RSS / connection** | 7.96 KB | **2.90 KB** | **2.7x less RAM** |
-| **Total server RSS (2,000 conns)** | 15.55 MB | **5.66 MB** | **2.7x smaller** |
+| **Server RSS / connection** | 8.49 KB | **1.83 KB** | **4.6x less RAM** |
+| **Total server RSS (10,000 conns)** | 82.89 MB | **17.92 MB** | **4.6x smaller** |
 | **Live Ruby GC objects / connection** | 21 objs | **6 objs** | **3.5x fewer GC objects** |
-| **Broadcast latency (2,000 clients)** | 12.44 ms | **6.09 ms** | **2.0x faster** |
-| **End-to-end broadcast throughput** | 160,721 msg/s | **328,502 msg/s** | **2.0x higher** |
+| **Broadcast latency (10,000 clients)** | 67.78 ms | **38.02 ms** | **1.8x faster** |
+| **End-to-end broadcast throughput** | 147,530 msg/s | **263,036 msg/s** | **1.8x higher** |
 
 *Notes:*
-- *`sizeof(coax_conn_t)` in C is **256 bytes** with **0 bytes** of idle read buffer and **1** interned identifier shared across all 2,000 clients.*
-- *The Plain Ruby baseline above is a stripped-down, minimal pure-Ruby harness (~21 objects/conn). Full stock Rails ActionCable holds `ActionDispatch::Request`, `CookieJar`, `WebSocket::Driver::Hybi`, `Stream`, `MessageBuffer`, and `TaggedLoggerProxy` (~150–400 KB and 300–600+ Ruby objects per connection), where Coax's memory and GC wins are 20x–50x+.*
-- *End-to-end broadcast throughput above includes the Ruby client driver sequentially reading all 100,000 frames over loopback TCP.*
+- *`sizeof(coax_conn_t)` in C is **256 bytes** with **0 bytes** of idle read buffer and **1** interned identifier shared across all 10,000 clients.*
+- *The Plain Ruby baseline above is a stripped-down, minimal pure-Ruby harness (~21 objects/conn). Full stock Rails ActionCable holds `ActionDispatch::Request`, `CookieJar`, `WebSocket::Driver::Hybi`, `Stream`, `MessageBuffer`, and `TaggedLoggerProxy` (~150–400 KB and 300–600+ Ruby objects per connection, or ~1.5–4.0 GB for 10,000 clients).*
+- *End-to-end broadcast throughput above includes the single-threaded Ruby client driver sequentially reading all 200,000 frames over loopback TCP.*
 
 ## Development & Testing
 
@@ -82,7 +82,7 @@ ruby -S rake compile     # Build ext/coax/coax_ext.so
 ruby -S rake test_c      # Run C11 unit tests with ASan + UBSan (-Wall -Wextra -Werror)
 ruby -S rake test_ruby   # Run Ruby protocol, hibernation, and stampede tests
 ruby -S rake test        # Run everything
-CLIENTS=2000 BROADCASTS=50 ruby bench/compare_ruby_vs_coax.rb
+CLIENTS=10000 BROADCASTS=20 ruby bench/compare_ruby_vs_coax.rb
 ```
 
 See [plans/architecture.md](plans/architecture.md) for the full design document.

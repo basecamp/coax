@@ -233,6 +233,7 @@ def run_benchmark(mode)
     cfg = Coax::Configuration.new
     cfg.heartbeat_interval_ms = 60_000
     cfg.worker_threads = 4
+    cfg.max_pending_handshakes = [N_CLIENTS * 2, 10_000].max
     eng = Coax::Engine.new(cfg)
     eng.start
 
