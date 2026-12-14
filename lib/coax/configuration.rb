@@ -8,6 +8,7 @@ module Coax
       enabled
       worker_threads
       ractor_workers
+      ractor_default_channels
       heartbeat_interval_ms
       max_write_queue_bytes
       max_frame_size
@@ -21,7 +22,7 @@ module Coax
     ].freeze
 
     attr_reader(*OPTION_NAMES)
-    attr_reader :auto_configured, :detected_nofile_limit, :detected_db_pool_size
+    attr_reader :auto_configured, :detected_nofile_limit, :detected_db_pool_size, :detected_ractorize
 
     OPTION_NAMES.each do |name|
       define_method(:"#{name}=") do |val|
@@ -35,10 +36,12 @@ module Coax
       @auto_configured = false
       @detected_nofile_limit = nil
       @detected_db_pool_size = nil
+      @detected_ractorize = false
 
       @enabled = true
       @worker_threads = 4
-      @ractor_workers = 0 # Opt-in: set > 0 (e.g. Etc.nprocessors) for `ractor_safe!` channels
+      @ractor_workers = 0 # Opt-in (or auto-enabled when Rails `config.ractorize = true`)
+      @ractor_default_channels = false
       @heartbeat_interval_ms = 3_000
       @max_write_queue_bytes = 512 * 1024
       @max_frame_size = 1024 * 1024
@@ -57,15 +60,17 @@ module Coax
 
     # Auto-tune defaults from the host machine and Rails/ActionCable configuration.
     # Any option explicitly set by the user always takes precedence.
-    def auto_configure!(cable_config: nil, db_pool_size: nil, nofile_limit: nil,
-                        cpu_count: nil, memory_bytes: nil)
+    def auto_configure!(rails_config: nil, cable_config: nil, db_pool_size: nil, nofile_limit: nil,
+                        cpu_count: nil, memory_bytes: nil, ractorize: nil)
       cpus = cpu_count || detect_cpu_count
       nofile = nofile_limit || detect_nofile_limit
       mem = memory_bytes || detect_memory_bytes
       pool = db_pool_size || detect_db_pool_size
+      ractorized = ractorize.nil? ? detect_rails_ractorize(rails_config) : (ractorize == true)
 
       @detected_nofile_limit = nofile
       @detected_db_pool_size = pool
+      @detected_ractorize = ractorized
 
       # 1. Worker threads: respect ActionCable worker_pool_size, capped below DB pool
       #    so ActionCable never starves regular Puma HTTP requests.
@@ -121,7 +126,18 @@ module Coax
         end
       end
 
-      # 5. Logger: inherit ActionCable or Rails logger if not set explicitly.
+      # 5. Rails Ractor mode (`config.ractorize = true` / `Rails.application.ractorize!`):
+      #    auto-enable parallel Ractor workers and default stateless channels to Ractors.
+      if ractorized
+        unless explicit?(:ractor_workers)
+          @ractor_workers = [[cpus, 1].max, 16].min
+        end
+        unless explicit?(:ractor_default_channels)
+          @ractor_default_channels = true
+        end
+      end
+
+      # 6. Logger: inherit ActionCable or Rails logger if not set explicitly.
       unless explicit?(:logger)
         @logger =
           if cable_config && cable_config.respond_to?(:logger) && cable_config.logger
@@ -186,6 +202,14 @@ module Coax
       nil
     rescue StandardError
       nil
+    end
+
+    def detect_rails_ractorize(rails_config)
+      cfg = rails_config || (defined?(Rails) && Rails.respond_to?(:application) && Rails.application&.config)
+      return false unless cfg && cfg.respond_to?(:ractorize)
+      cfg.ractorize == true
+    rescue StandardError
+      false
     end
   end
 end

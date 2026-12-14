@@ -371,9 +371,14 @@ module Coax
       when "message"
         data = msg["data"]
         return unless data.is_a?(String)
-        if @ractor_pool && (klass = record.hibernated_identifiers[identifier]) &&
-           klass.respond_to?(:coax_ractor_safe?) && klass.coax_ractor_safe?
-          @ractor_pool.dispatch(conn_id, klass.name, identifier, data, record.identifiers)
+        if @ractor_pool && (klass = record.hibernated_identifiers[identifier])
+          pref = klass.respond_to?(:coax_ractor_safe?) ? klass.coax_ractor_safe? : nil
+          use_ractor = pref.nil? ? @config.ractor_default_channels : (pref == true)
+          if use_ractor
+            @ractor_pool.dispatch(conn_id, klass.name, identifier, data, record.identifiers)
+          else
+            @channel_runtime.perform_message(record, identifier, data, server: record.server)
+          end
         else
           @channel_runtime.perform_message(record, identifier, data, server: record.server)
         end

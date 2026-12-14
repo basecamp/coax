@@ -235,7 +235,7 @@ module Coax
       end
 
       def coax_ractor_safe?
-        @coax_ractor_safe == true
+        defined?(@coax_ractor_safe) ? @coax_ractor_safe : nil
       end
     end
 

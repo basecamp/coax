@@ -9,7 +9,32 @@ class TestAutoConfiguration < Minitest::Test
   include WsTestHelper
 
   FakeCableConfig = Struct.new(:worker_pool_size, :allowed_request_origins, :disable_request_forgery_protection, :logger, keyword_init: true)
+  FakeRailsConfig = Struct.new(:ractorize, keyword_init: true)
   FakeServer = Struct.new(:config)
+
+  def test_auto_configures_ractors_when_rails_ractorize_is_enabled
+    # Disabled by default when Rails config.ractorize is false/unset
+    cfg_off = Coax::Configuration.new
+    cfg_off.auto_configure!(rails_config: FakeRailsConfig.new(ractorize: false), cpu_count: 8)
+    assert_equal 0, cfg_off.ractor_workers
+    assert_equal false, cfg_off.ractor_default_channels
+    refute cfg_off.detected_ractorize
+
+    # Auto-enabled when Rails config.ractorize = true
+    cfg_on = Coax::Configuration.new
+    cfg_on.auto_configure!(rails_config: FakeRailsConfig.new(ractorize: true), cpu_count: 8)
+    assert_equal 8, cfg_on.ractor_workers
+    assert_equal true, cfg_on.ractor_default_channels
+    assert cfg_on.detected_ractorize
+
+    # Explicit overrides still win
+    cfg_custom = Coax::Configuration.new
+    cfg_custom.ractor_workers = 3
+    cfg_custom.ractor_default_channels = false
+    cfg_custom.auto_configure!(rails_config: FakeRailsConfig.new(ractorize: true), cpu_count: 16)
+    assert_equal 3, cfg_custom.ractor_workers
+    assert_equal false, cfg_custom.ractor_default_channels
+  end
 
   def test_auto_tunes_from_rails_db_pool_and_machine_limits
     cfg = Coax::Configuration.new
