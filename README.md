@@ -34,6 +34,8 @@ That's it—ActionCable automatically uses Coax on Rails boot.
 
 ## Configuration (Optional)
 
+Out of the box, `Coax::Railtie` automatically tunes Coax on boot to match your machine (`Etc.nprocessors`, `RLIMIT_NOFILE`, available RAM) and your Rails/ActionCable settings (`ActiveRecord` DB pool size, `ActionCable.server.config.worker_pool_size`, `allowed_request_origins`, `disable_request_forgery_protection`, `logger`). Any option you set explicitly always overrides the auto-tuned default:
+
 ```ruby
 # config/initializers/coax.rb
 Coax.configure do |config|

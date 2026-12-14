@@ -19,6 +19,10 @@ module Coax
       yield @configuration
     end
 
+    def auto_configure!(**kwargs)
+      @configuration.auto_configure!(**kwargs)
+    end
+
     def install!
       return if @installed
       if defined?(ActionCable::Server::Base)

@@ -93,6 +93,12 @@ module Coax
         return [400, { "content-type" => "text/plain" }, ["Bad WebSocket Upgrade Request"]]
       end
 
+      # Honor ActionCable's request origin / CSRF protection before hijacking
+      unless allow_request_origin?(env, server)
+        log_warn("Request origin not allowed: #{env['HTTP_ORIGIN']}")
+        return [403, { "content-type" => "text/plain" }, ["Forbidden"]]
+      end
+
       # Stampede admission gate: shed immediately with jittered Retry-After if overloaded/draining
       unless @reactor.try_admit?
         retry_after = Coax::Native.stampede_retry_after(@seed += 1)
@@ -395,6 +401,32 @@ module Coax
           @pinned_listeners.delete(stream) if list.empty?
         end
       end
+    end
+
+    def allow_request_origin?(env, server)
+      return true unless server && server.respond_to?(:config)
+      cfg = server.config
+      return true if cfg.respond_to?(:disable_request_forgery_protection) && cfg.disable_request_forgery_protection
+
+      origin = env["HTTP_ORIGIN"]
+      return true if origin.nil? || origin.empty?
+
+      allowed = cfg.respond_to?(:allowed_request_origins) ? cfg.allowed_request_origins : nil
+      if allowed
+        Array(allowed).any? do |pattern|
+          pattern.is_a?(Regexp) ? pattern.match?(origin) : (pattern.to_s == origin)
+        end
+      else
+        scheme = env["HTTP_X_FORWARDED_PROTO"] || env["rack.url_scheme"] || "http"
+        host = env["HTTP_X_FORWARDED_HOST"] || env["HTTP_HOST"]
+        return true unless host
+        origin == "#{scheme}://#{host}"
+      end
+    end
+
+    def log_warn(msg)
+      logger = @config.logger
+      logger.warn("[Coax] #{msg}") if logger && logger.respond_to?(:warn)
     end
   end
 end

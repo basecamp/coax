@@ -1,31 +1,140 @@
 # frozen_string_literal: true
 
+require "etc"
+
 module Coax
   class Configuration
-    attr_accessor :enabled,
-                  :worker_threads,
-                  :heartbeat_interval_ms,
-                  :max_write_queue_bytes,
-                  :max_frame_size,
-                  :max_connects_per_sec,
-                  :max_subscribes_per_sec,
-                  :max_pending_handshakes,
-                  :drain_timeout,
-                  :hibernation,
-                  :strip_env
+    OPTION_NAMES = %i[
+      enabled
+      worker_threads
+      heartbeat_interval_ms
+      max_write_queue_bytes
+      max_frame_size
+      max_connects_per_sec
+      max_subscribes_per_sec
+      max_pending_handshakes
+      drain_timeout
+      hibernation
+      strip_env
+      logger
+    ].freeze
+
+    attr_reader(*OPTION_NAMES)
+    attr_reader :auto_configured, :detected_nofile_limit, :detected_db_pool_size
+
+    OPTION_NAMES.each do |name|
+      define_method(:"#{name}=") do |val|
+        @explicit[name] = true
+        instance_variable_set(:"@#{name}", val)
+      end
+    end
 
     def initialize
+      @explicit = {}
+      @auto_configured = false
+      @detected_nofile_limit = nil
+      @detected_db_pool_size = nil
+
       @enabled = true
       @worker_threads = 4
       @heartbeat_interval_ms = 3_000
       @max_write_queue_bytes = 512 * 1024
       @max_frame_size = 1024 * 1024
-      @max_connects_per_sec = 0.0    # 0 = unlimited; set e.g. 500.0 for DB-pool protection
-      @max_subscribes_per_sec = 0.0  # 0 = unlimited; set e.g. 2000.0 for DB-pool protection
+      @max_connects_per_sec = 0.0
+      @max_subscribes_per_sec = 0.0
       @max_pending_handshakes = 10_000
       @drain_timeout = 10
       @hibernation = true
       @strip_env = true
+      @logger = nil
+    end
+
+    def explicit?(name)
+      @explicit[name.to_sym] == true
+    end
+
+    # Auto-tune defaults from the host machine and Rails/ActionCable configuration.
+    # Any option explicitly set by the user always takes precedence.
+    def auto_configure!(cable_config: nil, db_pool_size: nil, nofile_limit: nil,
+                        cpu_count: nil, memory_bytes: nil)
+      cpus = cpu_count || detect_cpu_count
+      nofile = nofile_limit || detect_nofile_limit
+      mem = memory_bytes || detect_memory_bytes
+      pool = db_pool_size || detect_db_pool_size
+
+      @detected_nofile_limit = nofile
+      @detected_db_pool_size = pool
+
+      # 1. Worker threads: respect ActionCable worker_pool_size, capped below DB pool
+      #    so ActionCable never starves regular Puma HTTP requests.
+      unless explicit?(:worker_threads)
+        base_workers =
+          if cable_config && cable_config.respond_to?(:worker_pool_size) && cable_config.worker_pool_size.to_i > 0
+            cable_config.worker_pool_size.to_i
+          else
+            [cpus, 4].min
+          end
+
+        if pool && pool > 0
+          safe_cap = pool >= 4 ? [(pool * 0.6).floor, 1].max : [pool - 1, 1].max
+          @worker_threads = [base_workers, safe_cap].min
+        else
+          @worker_threads = [base_workers, 1].max
+        end
+      end
+
+      # 2. Pending handshakes: cap safely below OS RLIMIT_NOFILE, reserving headroom
+      #    for Puma HTTP sockets, DB connections, and open files.
+      unless explicit?(:max_pending_handshakes)
+        if nofile && nofile > 0
+          reserve = [256, (nofile * 0.2).to_i].max
+          headroom = [nofile - reserve, 64].max
+          @max_pending_handshakes = [headroom, 10_000].min
+        end
+      end
+
+      # 3. Stampede rate limits: scale smoothly with DB pool size (or CPUs if no AR).
+      unless explicit?(:max_connects_per_sec)
+        @max_connects_per_sec =
+          if pool && pool > 0
+            [pool * 40.0, 100.0].max
+          else
+            [cpus * 250.0, 500.0].max
+          end
+      end
+
+      unless explicit?(:max_subscribes_per_sec)
+        @max_subscribes_per_sec =
+          if pool && pool > 0
+            [pool * 120.0, 300.0].max
+          else
+            [cpus * 750.0, 1_500.0].max
+          end
+      end
+
+      # 4. Slow-consumer cap: tighten on small-memory containers (< 1 GiB RAM).
+      unless explicit?(:max_write_queue_bytes)
+        if mem && mem < (1024 * 1024 * 1024)
+          @max_write_queue_bytes = 256 * 1024
+        end
+      end
+
+      # 5. Logger: inherit ActionCable or Rails logger if not set explicitly.
+      unless explicit?(:logger)
+        @logger =
+          if cable_config && cable_config.respond_to?(:logger) && cable_config.logger
+            cable_config.logger
+          elsif defined?(Rails) && Rails.respond_to?(:logger)
+            Rails.logger
+          end
+      end
+
+      @auto_configured = true
+      self
+    end
+
+    def low_nofile_warning?
+      @detected_nofile_limit && @detected_nofile_limit < 4096
     end
 
     def to_reactor_options
@@ -37,6 +146,44 @@ module Coax
         max_subscribes_per_sec: @max_subscribes_per_sec.to_f,
         max_pending_handshakes: @max_pending_handshakes
       }
+    end
+
+    private
+
+    def detect_cpu_count
+      [Etc.nprocessors, 1].max
+    rescue StandardError
+      2
+    end
+
+    def detect_nofile_limit
+      return nil unless Process.respond_to?(:getrlimit) && defined?(Process::RLIMIT_NOFILE)
+      soft, _hard = Process.getrlimit(Process::RLIMIT_NOFILE)
+      soft.to_i > 0 ? soft.to_i : nil
+    rescue StandardError
+      nil
+    end
+
+    def detect_memory_bytes
+      if File.readable?("/proc/meminfo")
+        kb = File.read("/proc/meminfo")[/MemTotal:\s+(\d+)\s+kB/, 1]
+        return kb.to_i * 1024 if kb
+      end
+      nil
+    rescue StandardError
+      nil
+    end
+
+    def detect_db_pool_size
+      if defined?(ActiveRecord::Base) && ActiveRecord::Base.respond_to?(:connection_db_config)
+        cfg = ActiveRecord::Base.connection_db_config
+        return cfg.pool.to_i if cfg && cfg.respond_to?(:pool) && cfg.pool.to_i > 0
+      end
+      env_threads = ENV["RAILS_MAX_THREADS"]
+      return env_threads.to_i if env_threads && env_threads.to_i > 0
+      nil
+    rescue StandardError
+      nil
     end
   end
 end
