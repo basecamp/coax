@@ -1,0 +1,118 @@
+# frozen_string_literal: true
+
+require "json"
+
+module Coax
+  # Lightweight connection record implementing ActionCable::Connection::Base semantics
+  # with Tier 1 automatic Rack `env` stripping after `connect` finishes.
+  class ConnectionRecord
+    attr_reader :conn_id, :connection_class, :identifiers, :protocol
+    attr_reader :pinned_channels, :hibernated_identifiers
+    attr_accessor :env_stripped
+
+    def initialize(conn_id:, engine:, connection_class:, env:, protocol:)
+      @conn_id = conn_id
+      @engine = engine
+      @connection_class = connection_class
+      @protocol = protocol
+      @env = env
+      @identifiers = {}
+      @pinned_channels = {}       # identifier_str => channel instance (stateful/custom callback)
+      @hibernated_identifiers = {} # identifier_str => channel_class (dehydrated!)
+      @env_stripped = false
+      @closed = false
+    end
+
+    def env
+      @env || @minimal_env
+    end
+
+    def remote_ip
+      (@env && (@env["HTTP_X_FORWARDED_FOR"] || @env["REMOTE_ADDR"])) || @remote_ip
+    end
+
+    def path
+      (@env && @env["PATH_INFO"]) || @path
+    end
+
+    def strip_env!
+      return if @env_stripped || @env.nil?
+      return if @connection_class.respond_to?(:coax_retain_env?) && @connection_class.coax_retain_env?
+
+      @remote_ip = @env["HTTP_X_FORWARDED_FOR"] || @env["REMOTE_ADDR"]
+      @path = @env["PATH_INFO"]
+      @minimal_env = {
+        "PATH_INFO" => @path,
+        "REMOTE_ADDR" => @remote_ip,
+        "HTTP_SEC_WEBSOCKET_PROTOCOL" => @protocol
+      }.freeze
+      @env = nil
+      @env_stripped = true
+    end
+
+    def transmit(cable_message)
+      return if @closed
+      json = cable_message.is_a?(String) ? cable_message : JSON.generate(cable_message)
+      @engine.send_text(@conn_id, json)
+    end
+
+    def close(reason: nil, reconnect: true)
+      return if @closed
+      if reason
+        transmit(type: "disconnect", reason: reason, reconnect: reconnect)
+      end
+      @closed = true
+      @engine.close_conn(@conn_id, 1001, reason.to_s)
+    end
+
+    def closed?
+      @closed
+    end
+
+    def mark_closed!
+      @closed = true
+    end
+
+    def all_channels_hibernated?
+      @pinned_channels.empty?
+    end
+
+    # Build a live Ruby connection object (e.g. ApplicationCable::Connection) for
+    # running connect/disconnect or channel callbacks.
+    def materialize_connection(server: nil)
+      if defined?(ActionCable::Connection::Base) && @connection_class < ActionCable::Connection::Base
+        conn = @connection_class.allocate
+        conn.instance_variable_set(:@server, server)
+        conn.instance_variable_set(:@env, env)
+        conn.instance_variable_set(:@protocol, @protocol)
+        conn.instance_variable_set(:@coax_record, self)
+        @identifiers.each do |k, v|
+          conn.instance_variable_set(:"@#{k}", v)
+        end
+        conn
+      else
+        # Standalone / non-Rails connection class (used in unit tests & lightweight apps)
+        conn = @connection_class.new(self)
+        @identifiers.each do |k, v|
+          conn.instance_variable_set(:"@#{k}", v)
+        end
+        conn
+      end
+    end
+
+    def capture_identifiers_from!(conn)
+      id_names =
+        if @connection_class.respond_to?(:identifiers)
+          @connection_class.identifiers
+        else
+          []
+        end
+      id_names.each do |name|
+        ivar = :"@#{name}"
+        if conn.instance_variable_defined?(ivar)
+          @identifiers[name] = conn.instance_variable_get(ivar)
+        end
+      end
+    end
+  end
+end

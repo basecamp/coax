@@ -1,0 +1,274 @@
+#include "platform.h"
+#include "buf.h"
+#include "ws.h"
+#include "conn.h"
+#include "pubsub.h"
+#include "stampede.h"
+#include "reactor.h"
+
+#include <assert.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#ifndef _WIN32
+  #include <sys/socket.h>
+  #include <unistd.h>
+#endif
+
+static void test_ws_accept_key(void) {
+    /* RFC 6455 §1.3 official test vector */
+    const char *key = "dGhlIHNhbXBsZSBub25jZQ==";
+    char out[29];
+    coax_ws_accept_key(key, strlen(key), out);
+    assert(strcmp(out, "s3pPLMBiTxaQ9kYGzzhZRbK+xOo=") == 0);
+
+    /* Case-insensitive multi-token Connection header (old Firefox/proxies) */
+    assert(coax_ws_header_has_token("keep-alive, Upgrade", 19, "upgrade"));
+    assert(!coax_ws_header_has_token("keep-alive", 10, "upgrade"));
+
+    const char *proto = NULL;
+    size_t plen = 0;
+    assert(coax_ws_select_protocol("actioncable-v1-json, actioncable-unsupported", 44, &proto, &plen));
+    assert(plen == 19 && memcmp(proto, "actioncable-v1-json", 19) == 0);
+    printf("  [PASS] test_ws_accept_key\n");
+}
+
+typedef struct {
+    char last_msg[1024];
+    size_t last_len;
+    int msg_count;
+    int ping_count;
+    uint16_t close_code;
+    int close_count;
+} test_ws_sink_t;
+
+static void sink_on_msg(void *ctx, uint8_t op, const uint8_t *data, size_t len) {
+    (void)op;
+    test_ws_sink_t *s = (test_ws_sink_t *)ctx;
+    assert(len < sizeof(s->last_msg));
+    memcpy(s->last_msg, data, len);
+    s->last_msg[len] = '\0';
+    s->last_len = len;
+    s->msg_count++;
+}
+
+static void sink_on_ping(void *ctx, const uint8_t *data, size_t len) {
+    (void)data; (void)len;
+    test_ws_sink_t *s = (test_ws_sink_t *)ctx;
+    s->ping_count++;
+}
+
+static void sink_on_close(void *ctx, uint16_t code, const uint8_t *reason, size_t len) {
+    (void)reason; (void)len;
+    test_ws_sink_t *s = (test_ws_sink_t *)ctx;
+    s->close_code = code;
+    s->close_count++;
+}
+
+static size_t make_client_frame(uint8_t *out, uint8_t fin, uint8_t op,
+                                const uint8_t *payload, size_t len, const uint8_t mask[4]) {
+    size_t pos = 0;
+    out[pos++] = (uint8_t)((fin ? 0x80U : 0x00U) | (op & 0x0FU));
+    if (len < 126) {
+        out[pos++] = (uint8_t)(0x80U | len);
+    } else {
+        out[pos++] = (uint8_t)(0x80U | 126);
+        coax_write_be16(out + pos, (uint16_t)len);
+        pos += 2;
+    }
+    memcpy(out + pos, mask, 4);
+    pos += 4;
+    for (size_t i = 0; i < len; i++) {
+        out[pos++] = payload[i] ^ mask[i & 3U];
+    }
+    return pos;
+}
+
+static void test_ws_fragmented_and_interleaved_ping(void) {
+    coax_ws_parser_t p;
+    coax_ws_parser_init(&p, 65536);
+    test_ws_sink_t sink = {0};
+    coax_ws_callbacks_t cb = { .on_message = sink_on_msg, .on_ping = sink_on_ping, .on_close = sink_on_close };
+
+    uint8_t mask[4] = { 0x37, 0xFA, 0x21, 0x3D };
+    uint8_t f1[64], f2[64], f3[64];
+    /* Fragment 1: "Hel" (also tests split multi-byte UTF-8 next) */
+    const uint8_t part1[] = "Hello, \xF0\x9F"; /* First 2 bytes of emoji 🚀 (F0 9F 9A 80) */
+    const uint8_t ping_p[] = "hi";
+    const uint8_t part2[] = "\x9A\x80 Coax!";
+
+    size_t n1 = make_client_frame(f1, 0, COAX_WS_OP_TEXT, part1, sizeof(part1) - 1, mask);
+    size_t n2 = make_client_frame(f2, 1, COAX_WS_OP_PING, ping_p, 2, mask);
+    size_t n3 = make_client_frame(f3, 1, COAX_WS_OP_CONT, part2, sizeof(part2) - 1, mask);
+
+    /* Feed byte-by-byte to stress state machine */
+    for (size_t i = 0; i < n1; i++) {
+        assert(coax_ws_parser_feed(&p, f1 + i, 1, &cb, &sink) == COAX_WS_OK);
+    }
+    assert(sink.msg_count == 0);
+    for (size_t i = 0; i < n2; i++) {
+        assert(coax_ws_parser_feed(&p, f2 + i, 1, &cb, &sink) == COAX_WS_OK);
+    }
+    assert(sink.ping_count == 1);
+    assert(sink.msg_count == 0);
+    for (size_t i = 0; i < n3; i++) {
+        assert(coax_ws_parser_feed(&p, f3 + i, 1, &cb, &sink) == COAX_WS_OK);
+    }
+    assert(sink.msg_count == 1);
+    assert(strcmp(sink.last_msg, "Hello, \xF0\x9F\x9A\x80 Coax!") == 0);
+    /* Verify idle read buffer was released (0 bytes idle memory!) */
+    assert(p.msg_buf == NULL);
+
+    /* Invalid UTF-8 rejected with 1007 */
+    uint8_t bad_utf8[3] = { 0xFF, 0xFE, 0xFD };
+    size_t nb = make_client_frame(f1, 1, COAX_WS_OP_TEXT, bad_utf8, 3, mask);
+    assert(coax_ws_parser_feed(&p, f1, nb, &cb, &sink) == COAX_WS_ERR_UTF8);
+
+    coax_ws_parser_destroy(&p);
+    printf("  [PASS] test_ws_fragmented_and_interleaved_ping\n");
+}
+
+typedef struct {
+    int count;
+    coax_buf_t *last_frame;
+} ps_deliver_ctx_t;
+
+static void ps_deliver(uint64_t cid, coax_buf_t *frame, void *ctx) {
+    (void)cid;
+    ps_deliver_ctx_t *d = (ps_deliver_ctx_t *)ctx;
+    d->count++;
+    if (!d->last_frame) d->last_frame = coax_buf_ref(frame);
+    else assert(d->last_frame == frame); /* Zero-copy: exact same frame pointer! */
+}
+
+static void test_pubsub_zero_copy_fanout(void) {
+    coax_conn_pool_t pool;
+    coax_conn_pool_init(&pool, 65536, 65536);
+    coax_pubsub_t ps;
+    coax_pubsub_init(&ps);
+
+    const char *stream = "room_42";
+    const char *ident = "{\"channel\":\"ChatChannel\",\"room_id\":42}";
+    coax_conn_t *conns[100];
+    for (int i = 0; i < 100; i++) {
+        conns[i] = coax_conn_alloc(&pool, COAX_INVALID_SOCK);
+        bool activated = false;
+        assert(coax_pubsub_subscribe(&ps, conns[i], stream, strlen(stream), ident, strlen(ident), &activated));
+        if (i == 0) assert(activated == true);
+        else assert(activated == false);
+    }
+
+    /* Identifier should be interned ONCE across all 100 clients! */
+    assert(ps.ident_count == 1);
+    assert(ps.stream_count == 1);
+    assert(ps.total_subscriptions == 100);
+
+    ps_deliver_ctx_t d = {0};
+    const char *payload = "{\"body\":\"hello\"}";
+    uint32_t delivered = coax_pubsub_broadcast(&ps, stream, strlen(stream),
+                                               payload, strlen(payload), ps_deliver, &d);
+    assert(delivered == 100);
+    assert(d.count == 100);
+    assert(d.last_frame != NULL);
+    /* Frame payload starts at offset 2 (since total < 126) */
+    const char *expected = "{\"identifier\":\"{\\\"channel\\\":\\\"ChatChannel\\\",\\\"room_id\\\":42}\",\"message\":{\"body\":\"hello\"}}";
+    assert(d.last_frame->len == 2 + strlen(expected));
+    assert(memcmp(d.last_frame->data + 2, expected, strlen(expected)) == 0);
+    coax_buf_unref(d.last_frame);
+
+    for (int i = 0; i < 100; i++) {
+        coax_pubsub_unsubscribe_conn(&ps, conns[i], NULL, NULL);
+        coax_conn_free(&pool, conns[i]);
+    }
+    assert(ps.ident_count == 0);
+    assert(ps.stream_count == 0);
+    assert(ps.total_subscriptions == 0);
+
+    coax_pubsub_destroy(&ps);
+    coax_conn_pool_destroy(&pool);
+    printf("  [PASS] test_pubsub_zero_copy_fanout (sizeof(coax_conn_t) = %zu bytes)\n", sizeof(coax_conn_t));
+}
+
+static void test_reactor_end_to_end(void) {
+#ifndef _WIN32
+    coax_reactor_config_t cfg = {
+        .max_write_queue_bytes = 65536,
+        .max_frame_size = 65536,
+        .heartbeat_interval_ms = 5000,
+        .max_connects_per_sec = 1000.0,
+        .max_subscribes_per_sec = 1000.0,
+        .max_pending_handshakes = 100
+    };
+    coax_reactor_t *r = coax_reactor_create(&cfg);
+    assert(r != NULL);
+    assert(coax_reactor_start(r) == 0);
+
+    int sv[2];
+    assert(socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0);
+
+    coax_buf_t *welcome = coax_ws_frame_buf(COAX_WS_OP_TEXT, "{\"type\":\"welcome\"}", 18);
+    uint64_t cid = coax_reactor_add_conn(r, sv[0], welcome);
+    coax_buf_unref(welcome);
+    assert(cid > 0);
+
+    /* Client receives welcome frame */
+    uint8_t rbuf[256];
+    ssize_t nr = recv(sv[1], rbuf, sizeof(rbuf), 0);
+    assert(nr == 20);
+    assert(rbuf[0] == 0x81 && rbuf[1] == 18);
+    assert(memcmp(rbuf + 2, "{\"type\":\"welcome\"}", 18) == 0);
+
+    /* Client sends a masked message -> reactor pushes COAX_EVT_MESSAGE */
+    uint8_t mask[4] = { 1, 2, 3, 4 };
+    const char *cmsg = "{\"command\":\"subscribe\"}";
+    uint8_t frame[128];
+    size_t flen = make_client_frame(frame, 1, COAX_WS_OP_TEXT,
+                                    (const uint8_t *)cmsg, strlen(cmsg), mask);
+    assert(send(sv[1], frame, flen, 0) == (ssize_t)flen);
+
+    coax_event_t evt;
+    assert(coax_reactor_pop_event(r, &evt, 1000));
+    assert(evt.type == COAX_EVT_MESSAGE);
+    assert(evt.conn_id == cid);
+    assert(evt.len == strlen(cmsg));
+    assert(memcmp(evt.data, cmsg, evt.len) == 0);
+    coax_event_free_data(&evt);
+
+    /* Subscribe + broadcast via C pubsub */
+    assert(coax_reactor_subscribe(r, cid, "news", 4, "{\"channel\":\"News\"}", 18));
+    assert(coax_reactor_pop_event(r, &evt, 1000));
+    assert(evt.type == COAX_EVT_STREAM_ACTIVATED);
+    coax_event_free_data(&evt);
+
+    assert(coax_reactor_broadcast(r, "news", 4, "{\"hi\":1}", 8));
+    nr = recv(sv[1], rbuf, sizeof(rbuf), 0);
+    assert(nr > 2);
+    assert(rbuf[0] == 0x81);
+
+    /* Client closes -> reactor emits STREAM_DEACTIVATED + CLOSE */
+    close(sv[1]);
+    bool got_close = false;
+    for (int i = 0; i < 4 && !got_close; i++) {
+        if (coax_reactor_pop_event(r, &evt, 1000)) {
+            if (evt.type == COAX_EVT_CLOSE) got_close = true;
+            coax_event_free_data(&evt);
+        }
+    }
+    assert(got_close);
+
+    coax_reactor_stop(r);
+    coax_reactor_destroy(r);
+    printf("  [PASS] test_reactor_end_to_end\n");
+#endif
+}
+
+int main(void) {
+    printf("Running Coax C11 unit tests...\n");
+    test_ws_accept_key();
+    test_ws_fragmented_and_interleaved_ping();
+    test_pubsub_zero_copy_fanout();
+    test_reactor_end_to_end();
+    printf("All C11 tests passed!\n");
+    return 0;
+}

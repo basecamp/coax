@@ -1,0 +1,400 @@
+# frozen_string_literal: true
+
+require "json"
+require_relative "coax_ext"
+require_relative "configuration"
+require_relative "adapter_bridge"
+require_relative "connection_proxy"
+require_relative "channel_proxy"
+
+module Coax
+  class Engine
+    attr_reader :config, :reactor, :adapter_bridge, :channel_runtime
+
+    def initialize(config = Coax.configuration, pubsub_adapter: nil)
+      @config = config
+      @reactor = Coax::Native::Reactor.new(config.to_reactor_options)
+      @adapter_bridge = AdapterBridge.new(self, pubsub_adapter)
+      @channel_runtime = ChannelRuntime.new(self, config)
+
+      @conn_mutex = Mutex.new
+      @connections = {} # conn_id => ConnectionRecord
+
+      @pinned_mutex = Mutex.new
+      @pinned_listeners = Hash.new { |h, k| h[k] = [] } # stream => [{conn_id:, ident:, cb:, coder:}]
+
+      @work_queue = Thread::Queue.new
+      @workers = []
+      @dispatcher = nil
+      @running = false
+      @seed = 1
+      @hibernated_count = 0
+      @pinned_count = 0
+    end
+
+    def start
+      return self if @running
+      @running = true
+      @reactor.start
+
+      @config.worker_threads.times do |i|
+        @workers << Thread.new do
+          Thread.current.name = "coax-worker-#{i}"
+          worker_loop
+        end
+      end
+
+      @dispatcher = Thread.new do
+        Thread.current.name = "coax-dispatcher"
+        dispatcher_loop
+      end
+      self
+    end
+
+    def stop(drain_timeout: nil)
+      return unless @running
+      if drain_timeout && drain_timeout > 0
+        drain!(timeout: drain_timeout)
+        deadline = Process.clock_gettime(Process::CLOCK_MONOTONIC) + drain_timeout
+        while stats[:active_connections] > 0 && Process.clock_gettime(Process::CLOCK_MONOTONIC) < deadline
+          sleep 0.05
+        end
+      end
+
+      @running = false
+      @reactor.stop
+      @dispatcher&.join(2)
+      @dispatcher = nil
+
+      @config.worker_threads.times { @work_queue.push(:shutdown) }
+      @workers.each { |w| w.join(2) }
+      @workers.clear
+
+      @adapter_bridge.shutdown
+      @conn_mutex.synchronize { @connections.clear }
+      @pinned_mutex.synchronize { @pinned_listeners.clear }
+    end
+
+    def running?
+      @running
+    end
+
+    # Rack hijack entrypoint — returns in microseconds so Puma threads never stall!
+    def handle_rack_upgrade(env, connection_class:, server: nil)
+      start unless @running
+
+      upgrade = env["HTTP_UPGRADE"]
+      connection = env["HTTP_CONNECTION"]
+      ws_key = env["HTTP_SEC_WEBSOCKET_KEY"]
+
+      unless upgrade && upgrade.casecmp?("websocket") &&
+             Coax::Native.ws_header_has_token?(connection, "upgrade") &&
+             ws_key && !ws_key.empty?
+        return [400, { "content-type" => "text/plain" }, ["Bad WebSocket Upgrade Request"]]
+      end
+
+      # Stampede admission gate: shed immediately with jittered Retry-After if overloaded/draining
+      unless @reactor.try_admit?
+        retry_after = Coax::Native.stampede_retry_after(@seed += 1)
+        return [
+          503,
+          { "content-type" => "text/plain", "retry-after" => retry_after.to_s },
+          ["Service Temporarily Unavailable"]
+        ]
+      end
+
+      hijack = env["rack.hijack"]
+      unless hijack
+        @reactor.handshake_done
+        return [501, { "content-type" => "text/plain" }, ["Rack hijack not supported"]]
+      end
+
+      protocol = Coax::Native.ws_select_protocol(env["HTTP_SEC_WEBSOCKET_PROTOCOL"])
+      handshake_resp = Coax::Native.ws_handshake_response(ws_key, protocol)
+
+      io = hijack.call
+      conn_id = @reactor.add_fd(io.fileno, handshake_resp, true)
+      io.close rescue nil
+
+      unless conn_id
+        @reactor.handshake_done
+        return [-1, {}, []]
+      end
+
+      record = ConnectionRecord.new(
+        conn_id: conn_id,
+        engine: self,
+        connection_class: connection_class,
+        env: env,
+        protocol: protocol
+      )
+      @conn_mutex.synchronize { @connections[conn_id] = record }
+      @work_queue.push([:connect, record, server])
+
+      [-1, {}, []]
+    end
+
+    # Direct socket attach helper (for tests & standalone servers without Rack)
+    def attach_socket(io, connection_class:, env: {}, protocol: "actioncable-v1-json", handshake_response: nil, server: nil)
+      start unless @running
+      return nil unless @reactor.try_admit?
+
+      conn_id = @reactor.add_fd(io.fileno, handshake_response, true)
+      io.close rescue nil
+      unless conn_id
+        @reactor.handshake_done
+        return nil
+      end
+
+      record = ConnectionRecord.new(
+        conn_id: conn_id,
+        engine: self,
+        connection_class: connection_class,
+        env: env,
+        protocol: protocol
+      )
+      @conn_mutex.synchronize { @connections[conn_id] = record }
+      @work_queue.push([:connect, record, server])
+      conn_id
+    end
+
+    def send_text(conn_id, str)
+      @reactor.send_text(conn_id, str)
+    end
+
+    def close_conn(conn_id, code = 1000, reason = nil)
+      @reactor.close_conn(conn_id, code, reason)
+    end
+
+    def subscribe(conn_id, stream, identifier)
+      @reactor.subscribe(conn_id, stream, identifier)
+    end
+
+    def unsubscribe(conn_id, stream, identifier)
+      @reactor.unsubscribe(conn_id, stream, identifier)
+      remove_pinned_listener(conn_id, stream, identifier)
+    end
+
+    def unsubscribe_identifier(conn_id, identifier)
+      @reactor.unsubscribe_identifier(conn_id, identifier)
+      remove_pinned_listeners_for_ident(conn_id, identifier)
+    end
+
+    def subscribe_pinned(conn_id, stream, identifier, callback, coder)
+      activated = false
+      @pinned_mutex.synchronize do
+        activated = @pinned_listeners[stream].empty?
+        @pinned_listeners[stream] << { conn_id: conn_id, ident: identifier, cb: callback, coder: coder }
+      end
+      @adapter_bridge.on_stream_activated(stream) if activated
+    end
+
+    # Zero-copy native C broadcast + optional pinned Ruby callbacks
+    def broadcast_raw(stream, json_payload)
+      @reactor.broadcast(stream, json_payload)
+
+      listeners = @pinned_mutex.synchronize { @pinned_listeners[stream].dup }
+      return if listeners.empty?
+
+      listeners.each do |entry|
+        begin
+          decoded = entry[:coder] ? entry[:coder].decode(json_payload) : JSON.parse(json_payload)
+          entry[:cb].call(decoded)
+        rescue StandardError
+          nil
+        end
+      end
+    end
+
+    def broadcast(stream, payload)
+      @adapter_bridge.broadcast(stream, payload)
+    end
+
+    def drain!(timeout: @config.drain_timeout)
+      @reactor.drain((timeout.to_f * 1000).to_i)
+    end
+
+    def stats
+      st = @reactor.stats
+      @conn_mutex.synchronize do
+        st[:ruby_connection_records] = @connections.size
+        st[:hibernated_channels] = @hibernated_count
+        st[:pinned_channels] = @pinned_count
+      end
+      st
+    end
+
+    def connection_record(conn_id)
+      @conn_mutex.synchronize { @connections[conn_id] }
+    end
+
+    private
+
+    def dispatcher_loop
+      while @running
+        evt = @reactor.pop_event(100)
+        next unless evt
+
+        type, conn_id, close_code, data = evt
+        case type
+        when :message
+          @work_queue.push([:message, conn_id, data])
+        when :close
+          @work_queue.push([:close, conn_id, close_code])
+        when :stream_activated
+          @adapter_bridge.on_stream_activated(data)
+        when :stream_deactivated
+          @adapter_bridge.on_stream_deactivated(data)
+        end
+      end
+    end
+
+    def worker_loop
+      while (job = @work_queue.pop)
+        break if job == :shutdown
+
+        case job[0]
+        when :connect
+          handle_connect(job[1], job[2])
+        when :message
+          handle_message(job[1], job[2])
+        when :close
+          handle_close(job[1], job[2])
+        end
+      end
+    end
+
+    def wait_for_token(kind)
+      while @running
+        ok = (kind == :connect) ? @reactor.take_connect_token? : @reactor.take_subscribe_token?
+        return true if ok
+        sleep 0.005
+      end
+      false
+    end
+
+    def handle_connect(record, server)
+      return unless wait_for_token(:connect)
+
+      rejected = true
+      conn_obj = record.materialize_connection(server: server)
+
+      catch(:coax_rejected) do
+        begin
+          conn_obj.connect if conn_obj.respond_to?(:connect)
+          rejected = false
+        rescue StandardError
+          rejected = true
+        end
+      end
+
+      if rejected
+        record.close(reason: "unauthorized", reconnect: false)
+        return
+      end
+
+      record.capture_identifiers_from!(conn_obj)
+
+      # Tier 1: Strip Rack env / Request / Cookies immediately after connect!
+      record.strip_env! if @config.strip_env
+
+      # Send bog-standard ActionCable welcome frame
+      record.transmit(type: "welcome")
+    ensure
+      @reactor.handshake_done
+    end
+
+    def handle_message(conn_id, raw_json)
+      record = @conn_mutex.synchronize { @connections[conn_id] }
+      return unless record && !record.closed?
+
+      msg = JSON.parse(raw_json)
+      return unless msg.is_a?(Hash)
+
+      command = msg["command"]
+      identifier = msg["identifier"]
+      return unless identifier.is_a?(String)
+
+      case command
+      when "subscribe"
+        return unless wait_for_token(:subscribe)
+        mode = @channel_runtime.subscribe(record, identifier)
+        @conn_mutex.synchronize do
+          @hibernated_count += 1 if mode == :hibernated
+          @pinned_count += 1 if mode == :pinned
+        end
+      when "unsubscribe"
+        was_hib = record.hibernated_identifiers.key?(identifier)
+        was_pin = record.pinned_channels.key?(identifier)
+        @channel_runtime.unsubscribe(record, identifier)
+        @conn_mutex.synchronize do
+          @hibernated_count -= 1 if was_hib && @hibernated_count > 0
+          @pinned_count -= 1 if was_pin && @pinned_count > 0
+        end
+      when "message"
+        data = msg["data"]
+        @channel_runtime.perform_message(record, identifier, data) if data.is_a?(String)
+      end
+    rescue JSON::ParserError
+      nil
+    end
+
+    def handle_close(conn_id, _close_code)
+      record = @conn_mutex.synchronize { @connections.delete(conn_id) }
+      return unless record
+
+      hib_n = record.hibernated_identifiers.size
+      pin_n = record.pinned_channels.size
+      record.mark_closed!
+
+      remove_all_pinned_listeners_for_conn(conn_id)
+      @channel_runtime.teardown_connection(record)
+
+      @conn_mutex.synchronize do
+        @hibernated_count = [@hibernated_count - hib_n, 0].max
+        @pinned_count = [@pinned_count - pin_n, 0].max
+      end
+
+      # Only materialize Ruby Connection if disconnect is overridden
+      klass = record.connection_class
+      if overrides_disconnect?(klass)
+        conn_obj = record.materialize_connection
+        conn_obj.disconnect rescue nil
+      end
+    end
+
+    def overrides_disconnect?(klass)
+      return false unless klass.method_defined?(:disconnect)
+      owner = klass.instance_method(:disconnect).owner
+      return false if defined?(ActionCable::Connection::Base) && owner == ActionCable::Connection::Base
+      return false if owner == Coax::ConnectionBase
+      true
+    end
+
+    def remove_pinned_listener(conn_id, stream, identifier)
+      @pinned_mutex.synchronize do
+        list = @pinned_listeners[stream]
+        list.reject! { |e| e[:conn_id] == conn_id && e[:ident] == identifier }
+        @pinned_listeners.delete(stream) if list.empty?
+      end
+    end
+
+    def remove_pinned_listeners_for_ident(conn_id, identifier)
+      @pinned_mutex.synchronize do
+        @pinned_listeners.each do |stream, list|
+          list.reject! { |e| e[:conn_id] == conn_id && e[:ident] == identifier }
+          @pinned_listeners.delete(stream) if list.empty?
+        end
+      end
+    end
+
+    def remove_all_pinned_listeners_for_conn(conn_id)
+      @pinned_mutex.synchronize do
+        @pinned_listeners.each do |stream, list|
+          list.reject! { |e| e[:conn_id] == conn_id }
+          @pinned_listeners.delete(stream) if list.empty?
+        end
+      end
+    end
+  end
+end

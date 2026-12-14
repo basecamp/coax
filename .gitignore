@@ -1,0 +1,11 @@
+*.o
+*.so
+*.bundle
+*.dll
+*.gem
+ext/coax/Makefile
+ext/coax/mkmf.log
+lib/coax/coax_ext.*
+test/c/test_coax
+test/c/fuzz_ws
+Gemfile.lock

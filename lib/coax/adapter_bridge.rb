@@ -1,0 +1,71 @@
+# frozen_string_literal: true
+
+require "json"
+
+module Coax
+  # Bridges any ActionCable::SubscriptionAdapter (async, redis, solid_cable, postgresql, custom)
+  # to Coax's native C11 pub/sub fan-out table.
+  #
+  # For external adapters (redis, solid_cable, postgresql), Coax registers exactly ONE upstream
+  # subscription per active stream name, and fans out incoming payloads in C across all local
+  # subscribers using a single zero-copy WebSocket frame.
+  class AdapterBridge
+    def initialize(engine, pubsub_adapter = nil)
+      @engine = engine
+      @adapter = pubsub_adapter
+      @mutex = Mutex.new
+      @upstream_callbacks = {}
+    end
+
+    attr_accessor :adapter
+
+    def async_adapter?
+      return true if @adapter.nil?
+      klass = @adapter.class.name.to_s
+      klass.include?("SubscriptionAdapter::Async") || klass.include?("SubscriptionAdapter::Inline")
+    end
+
+    # Called by ActionCable.server.broadcast / adapter.broadcast
+    def broadcast(stream, payload)
+      json = payload.is_a?(String) ? payload : JSON.generate(payload)
+      if async_adapter?
+        @engine.broadcast_raw(stream.to_s, json)
+      else
+        @adapter.broadcast(stream.to_s, json)
+      end
+    end
+
+    # Invoked when C reactor reports a stream transitioned 0 -> 1 local subscribers
+    def on_stream_activated(stream)
+      return if async_adapter?
+      @mutex.synchronize do
+        return if @upstream_callbacks.key?(stream)
+        cb = ->(payload) {
+          json = payload.is_a?(String) ? payload : JSON.generate(payload)
+          @engine.broadcast_raw(stream, json)
+        }
+        @upstream_callbacks[stream] = cb
+        @adapter.subscribe(stream, cb)
+      end
+    end
+
+    # Invoked when C reactor reports a stream transitioned 1 -> 0 local subscribers
+    def on_stream_deactivated(stream)
+      return if async_adapter?
+      @mutex.synchronize do
+        cb = @upstream_callbacks.delete(stream)
+        @adapter.unsubscribe(stream, cb) if cb
+      end
+    end
+
+    def shutdown
+      return if async_adapter?
+      @mutex.synchronize do
+        @upstream_callbacks.each do |stream, cb|
+          @adapter.unsubscribe(stream, cb) rescue nil
+        end
+        @upstream_callbacks.clear
+      end
+    end
+  end
+end
