@@ -4,6 +4,8 @@ module Coax
   class Railtie < ::Rails::Railtie
     config.coax = Coax.configuration
 
+    Coax.install! if defined?(ActionCable::Channel::Base)
+
     initializer "coax.install_action_cable_hooks" do
       ActiveSupport.on_load(:action_cable) do
         Coax.install!

@@ -6,15 +6,16 @@ module Coax
   # Lightweight connection record implementing ActionCable::Connection::Base semantics
   # with Tier 1 automatic Rack `env` stripping after `connect` finishes.
   class ConnectionRecord
-    attr_reader :conn_id, :connection_class, :identifiers, :protocol
+    attr_reader :conn_id, :connection_class, :identifiers, :protocol, :server
     attr_reader :pinned_channels, :hibernated_identifiers
     attr_accessor :env_stripped
 
-    def initialize(conn_id:, engine:, connection_class:, env:, protocol:)
+    def initialize(conn_id:, engine:, connection_class:, env:, protocol:, server: nil)
       @conn_id = conn_id
       @engine = engine
       @connection_class = connection_class
       @protocol = protocol
+      @server = server
       @env = env
       @identifiers = {}
       @pinned_channels = {}       # identifier_str => channel instance (stateful/custom callback)
@@ -84,8 +85,13 @@ module Coax
         conn = @connection_class.allocate
         conn.instance_variable_set(:@server, server)
         conn.instance_variable_set(:@env, env)
+        conn.instance_variable_set(:@coder, ActiveSupport::JSON) if defined?(ActiveSupport::JSON)
         conn.instance_variable_set(:@protocol, @protocol)
         conn.instance_variable_set(:@coax_record, self)
+        logger = (server && server.respond_to?(:config) && server.config.logger) ||
+                 Coax.configuration.logger ||
+                 (defined?(Logger) ? Logger.new(IO::NULL) : nil)
+        conn.instance_variable_set(:@logger, logger)
         @identifiers.each do |k, v|
           conn.instance_variable_set(:"@#{k}", v)
         end

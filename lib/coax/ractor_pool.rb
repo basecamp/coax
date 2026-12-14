@@ -14,6 +14,10 @@ module Coax
       @identifiers = identifiers || {}
     end
 
+    def logger
+      nil
+    end
+
     def transmit(cable_message)
       json = cable_message.is_a?(String) ? cable_message : JSON.generate(cable_message)
       @reactor.send_text(@conn_id, json)
@@ -79,15 +83,17 @@ module Coax
               next unless data.is_a?(Hash)
 
               conn_proxy = Coax::RactorConnectionProxy.new(conn_id, shared_reactor, identifiers)
-              channel = klass.new(conn_proxy, identifier, params)
+              channel = klass.allocate
+              channel.instance_variable_set(:@connection, conn_proxy)
+              channel.instance_variable_set(:@identifier, identifier)
+              channel.instance_variable_set(:@params, params)
               channel.instance_variable_set(:@coax_reactor, shared_reactor)
               channel.instance_variable_set(:@coax_conn_id, conn_id)
 
-              if channel.respond_to?(:perform_action)
-                channel.perform_action(data)
-              else
-                action = data["action"] || "receive"
-                channel.public_send(action, data) if channel.respond_to?(action)
+              action = data["action"] || "receive"
+              if channel.respond_to?(action)
+                method_obj = channel.method(action)
+                method_obj.arity == 0 ? channel.public_send(action) : channel.public_send(action, data)
               end
             rescue StandardError
               nil

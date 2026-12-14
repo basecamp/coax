@@ -95,7 +95,22 @@ end
 
 *(Pure-Ruby compute like recursive `fib(33)` across 8 Ractors also scales **5.74x faster** on Ruby 4.0.10.)*
 
-## Benchmark: Plain Ruby vs. Coax
+## Benchmark: Real Rails 8.1 + Puma 8.1 (`async` / `redis` / `solid_cable`)
+
+Measured on Ruby 4.0.10, Rails 8.1.4.1, Puma 8.1.4, Redis 6.1, and SolidCable 4.1 (`CLIENTS=1000 BROADCASTS=10 ruby bench/rails_adapters_bench.rb`) against the dummy Rails app in [test/dummy/app.rb](test/dummy/app.rb) with 1,000 concurrent HTTP/1.1 WebSocket clients subscribed to `ChatChannel`:
+
+| Adapter | Mode | RSS / conn | Total RSS (1,000 conns) | GC objs / conn | Broadcast latency | Throughput |
+|---|---|---:|---:|---:|---:|---:|
+| `async` | Stock ActionCable | 34.3 KB | 33.5 MB | 194 | 31.64 ms | 31,609 msg/s |
+| `async` | **Coax** | **27.2 KB** (1.3x) | **26.6 MB** | **9** (21.5x) | **3.11 ms** (10.2x) | **321,630 msg/s** |
+| `redis` | Stock ActionCable | 37.6 KB | 36.7 MB | 194 | 31.13 ms | 32,126 msg/s |
+| `redis` | **Coax** | **32.3 KB** (1.2x) | **31.6 MB** | **9** (21.5x) | **3.15 ms** (9.9x) | **317,857 msg/s** |
+| `solid_cable` | Stock ActionCable | 32.9 KB | 32.2 MB | 198 | 62.13 ms | 16,094 msg/s |
+| `solid_cable` | **Coax** | **20.1 KB** (1.6x) | **19.7 MB** | **9** (21.4x) | **11.66 ms** (5.3x) | **85,779 msg/s** |
+
+*(At 2,000 clients on `async`, Stock ActionCable grows linearly to **78.1 MB** (`40.0 KB/conn`, `73.19 ms`), while Coax stays at **21.2 MB** (`10.8 KB/conn`, **3.7x less RAM**, `7.30 ms`, **10.0x faster**) as Puma's one-time connect-burst heap pages amortize.)*
+
+## Benchmark: Isolated Server Memory & Fan-Out (10,000 Clients)
 
 Measured on Ruby 3.4 (x86_64 Linux) via `CLIENTS=10000 BROADCASTS=20 ruby bench/compare_ruby_vs_coax.rb` — **10,000 concurrent loopback TCP WebSocket clients** subscribed to a shared room, 20 broadcasts (**200,000 end-to-end WebSocket deliveries**), with server and client driver in isolated processes so `VmRSS` reflects server-side memory only:
 

@@ -12,10 +12,15 @@ module Coax
       @identifier
       @params
       @streams
+      @logger
+      @unsubscribed
+      @reject_subscription
       @subscription_confirmation_sent
       @subscription_rejected
       @defer_subscription_confirmation
+      @defer_subscription_confirmation_counter
       @coax_engine
+      @coax_reactor
       @coax_conn_id
       @coax_pinned
       @coax_stream_callbacks
@@ -52,7 +57,10 @@ module Coax
 
       if rejected
         @engine.unsubscribe_identifier(record.conn_id, identifier_str)
-        return reject_subscription(record, identifier_str)
+        unless channel.respond_to?(:subscribe_to_channel) && channel.instance_variable_get(:@reject_subscription)
+          reject_subscription(record, identifier_str)
+        end
+        return :rejected
       end
 
       # Send ActionCable confirm_subscription unless already sent
@@ -289,11 +297,19 @@ module Coax
     end
 
     def reject
-      @subscription_rejected = true
+      if defined?(ActionCable::Channel::Base) && is_a?(ActionCable::Channel::Base)
+        super
+      else
+        @subscription_rejected = true
+      end
     end
 
     def subscription_rejected?
-      @subscription_rejected == true
+      if defined?(ActionCable::Channel::Base) && is_a?(ActionCable::Channel::Base)
+        super
+      else
+        @subscription_rejected == true
+      end
     end
   end
 

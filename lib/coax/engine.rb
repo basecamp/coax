@@ -142,7 +142,8 @@ module Coax
         engine: self,
         connection_class: connection_class,
         env: env,
-        protocol: protocol
+        protocol: protocol,
+        server: server
       )
       @conn_mutex.synchronize { @connections[conn_id] = record }
       @work_queue.push([:connect, record, server])
@@ -167,7 +168,8 @@ module Coax
         engine: self,
         connection_class: connection_class,
         env: env,
-        protocol: protocol
+        protocol: protocol,
+        server: server
       )
       @conn_mutex.synchronize { @connections[conn_id] = record }
       @work_queue.push([:connect, record, server])
@@ -335,7 +337,7 @@ module Coax
       case command
       when "subscribe"
         return unless wait_for_token(:subscribe)
-        mode = @channel_runtime.subscribe(record, identifier)
+        mode = @channel_runtime.subscribe(record, identifier, server: record.server)
         @conn_mutex.synchronize do
           @hibernated_count += 1 if mode == :hibernated
           @pinned_count += 1 if mode == :pinned
@@ -343,7 +345,7 @@ module Coax
       when "unsubscribe"
         was_hib = record.hibernated_identifiers.key?(identifier)
         was_pin = record.pinned_channels.key?(identifier)
-        @channel_runtime.unsubscribe(record, identifier)
+        @channel_runtime.unsubscribe(record, identifier, server: record.server)
         @conn_mutex.synchronize do
           @hibernated_count -= 1 if was_hib && @hibernated_count > 0
           @pinned_count -= 1 if was_pin && @pinned_count > 0
@@ -355,7 +357,7 @@ module Coax
            klass.respond_to?(:coax_ractor_safe?) && klass.coax_ractor_safe?
           @ractor_pool.dispatch(conn_id, klass.name, identifier, data, record.identifiers)
         else
-          @channel_runtime.perform_message(record, identifier, data)
+          @channel_runtime.perform_message(record, identifier, data, server: record.server)
         end
       end
     rescue JSON::ParserError

@@ -4,7 +4,6 @@ require_relative "coax/version"
 require_relative "coax/configuration"
 require_relative "coax/engine"
 require_relative "coax/server_ext"
-require_relative "coax/railtie" if defined?(Rails::Railtie)
 
 module Coax
   @configuration = Configuration.new
@@ -67,3 +66,5 @@ module Coax
     end
   end
 end
+
+require_relative "coax/railtie" if defined?(Rails::Railtie)

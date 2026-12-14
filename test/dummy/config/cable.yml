@@ -1,0 +1,14 @@
+development:
+  adapter: solid_cable
+  polling_interval: 0.01.seconds
+  message_retention: 1.hour
+
+test:
+  adapter: solid_cable
+  polling_interval: 0.01.seconds
+  message_retention: 1.hour
+
+production:
+  adapter: solid_cable
+  polling_interval: 0.01.seconds
+  message_retention: 1.hour
