@@ -6,6 +6,7 @@ require_relative "configuration"
 require_relative "adapter_bridge"
 require_relative "connection_proxy"
 require_relative "channel_proxy"
+require_relative "ractor_pool"
 
 module Coax
   class Engine
@@ -25,6 +26,7 @@ module Coax
 
       @work_queue = Thread::Queue.new
       @workers = []
+      @ractor_pool = nil
       @dispatcher = nil
       @running = false
       @seed = 1
@@ -36,6 +38,11 @@ module Coax
       return self if @running
       @running = true
       @reactor.start
+
+      if @config.ractor_workers.to_i > 0 && defined?(Ractor)
+        @ractor_pool = RactorPool.new(@reactor, size: @config.ractor_workers.to_i)
+        @ractor_pool.start
+      end
 
       @config.worker_threads.times do |i|
         @workers << Thread.new do
@@ -69,6 +76,9 @@ module Coax
       @config.worker_threads.times { @work_queue.push(:shutdown) }
       @workers.each { |w| w.join(2) }
       @workers.clear
+
+      @ractor_pool&.stop
+      @ractor_pool = nil
 
       @adapter_bridge.shutdown
       @conn_mutex.synchronize { @connections.clear }
@@ -226,6 +236,7 @@ module Coax
         st[:ruby_connection_records] = @connections.size
         st[:hibernated_channels] = @hibernated_count
         st[:pinned_channels] = @pinned_count
+        st[:ractor_workers] = @ractor_pool ? @ractor_pool.size : 0
       end
       st
     end
@@ -339,7 +350,13 @@ module Coax
         end
       when "message"
         data = msg["data"]
-        @channel_runtime.perform_message(record, identifier, data) if data.is_a?(String)
+        return unless data.is_a?(String)
+        if @ractor_pool && (klass = record.hibernated_identifiers[identifier]) &&
+           klass.respond_to?(:coax_ractor_safe?) && klass.coax_ractor_safe?
+          @ractor_pool.dispatch(conn_id, klass.name, identifier, data, record.identifiers)
+        else
+          @channel_runtime.perform_message(record, identifier, data)
+        end
       end
     rescue JSON::ParserError
       nil

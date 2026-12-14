@@ -53,10 +53,47 @@ end
 
 ### Opt-In Power Features
 
-- **`Coax.stats`**: Live engine metrics (`:active_connections`, `:hibernated_channels`, `:pinned_channels`, `:interned_identifiers`, `:total_broadcasts`, `:total_fanout_deliveries`, `:slow_consumer_drops`, `:shed_count`, `:native_pool_bytes`, etc.).
+- **`Coax.stats`**: Live engine metrics (`:active_connections`, `:hibernated_channels`, `:pinned_channels`, `:ractor_workers`, `:interned_identifiers`, `:total_broadcasts`, `:total_fanout_deliveries`, `:slow_consumer_drops`, `:shed_count`, `:native_pool_bytes`, etc.).
 - **`Coax.broadcast_raw(stream, pre_encoded_json)`**: Fan out pre-serialized JSON directly in C.
 - **`Coax.drain!(timeout: 10)`**: Trigger a staggered graceful drain with reconnect jitter.
 - **Per-class escape hatches:** `retain_env!` on a `Connection` class; `pin_channel!` or `hibernatable false` on a `Channel` class.
+
+### Opt-In Parallel Ractor Workers (Experimental)
+
+Coax's C11 extension is `rb_ext_ractor_safe(true)` and `RUBY_TYPED_FROZEN_SHAREABLE`, allowing multiple Ruby Ractors to share a single frozen `Coax::Native::Reactor` handle and call `send_text`, `subscribe`, and `broadcast` in parallel without GVL contention.
+
+Normal Rails/ActiveRecord channels stay on the main Ractor's thread pool. Opt individual channels into parallel Ractor execution with `ractor_safe!`:
+
+```ruby
+# 1. Enable the Ractor pool in config/initializers/coax.rb
+Coax.configure do |config|
+  config.ractor_workers = Etc.nprocessors # default: 0 (disabled)
+end
+
+# 2. Mark individual Ractor-safe channels
+class CryptoChannel < ApplicationCable::Channel
+  ractor_safe!
+
+  def subscribed
+    stream_from "room_#{params['id']}"
+  end
+
+  def sign_payload(data)
+    # Executes in parallel on a sharded Ractor worker (`conn_id % ractor_workers`)
+    sig = Digest::SHA256.hexdigest(data["blob"])
+    transmit(sig: sig, user: connection.user_id)
+  end
+end
+```
+
+**Ractor RPC Benchmark (`WORKERS=8 ruby bench/ractor_vs_threads.rb`, 32 clients, 512 SHA-256 signing RPCs):**
+
+| Mode | Total Time | RPC Throughput | Speedup |
+|---|---:|---:|---:|
+| Coax Threads (8 threads, 1 GVL) | 1,206.2 ms | 424 RPC/s | 1.00x |
+| **Coax Ractors (8 parallel Ractors)** | **324.4 ms** | **1,578 RPC/s** | **3.72x faster** |
+
+*Note on Ruby 3.4: C-backed Ractor-safe work (`Digest`, `OpenSSL`, `Zlib`, Coax C reactor calls) scales across cores today. Pure Ruby bytecode loops still hit Ruby 3.4's internal VM lock across Ractors and will gain additional speedup as Ruby 3.5/4.0 removes Ractor VM-lock contention.*
 
 ## Benchmark: Plain Ruby vs. Coax
 

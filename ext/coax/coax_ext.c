@@ -39,6 +39,9 @@ static const rb_data_type_t coax_reactor_type = {
         .dsize = reactor_memsize,
     },
     .flags = RUBY_TYPED_FREE_IMMEDIATELY
+#ifdef RUBY_TYPED_FROZEN_SHAREABLE
+             | RUBY_TYPED_FROZEN_SHAREABLE
+#endif
 };
 
 static coax_reactor_t *get_reactor(VALUE self) {
@@ -358,6 +361,9 @@ static VALUE rb_stampede_retry_after(VALUE self, VALUE vseed) {
 }
 
 void Init_coax_ext(void) {
+#ifdef HAVE_RB_EXT_RACTOR_SAFE
+    rb_ext_ractor_safe(true);
+#endif
     mCoax = rb_define_module("Coax");
     mNative = rb_define_module_under(mCoax, "Native");
 

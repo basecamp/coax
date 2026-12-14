@@ -214,6 +214,14 @@ module Coax
       def coax_hibernatable?
         defined?(@coax_hibernatable) ? @coax_hibernatable : nil
       end
+
+      def ractor_safe!(val = true)
+        @coax_ractor_safe = val
+      end
+
+      def coax_ractor_safe?
+        @coax_ractor_safe == true
+      end
     end
 
     def self.prepended(base)
@@ -225,26 +233,26 @@ module Coax
     end
 
     def stream_from(broadcasting, callback = nil, coder: nil, &block)
-      engine = instance_variable_get(:@coax_engine)
+      target = instance_variable_get(:@coax_engine) || instance_variable_get(:@coax_reactor)
       conn_id = instance_variable_get(:@coax_conn_id)
-      return super unless engine && conn_id
+      return super unless target && conn_id
 
       cb = callback || block
       default_coder = coder.nil? || (defined?(ActiveSupport::JSON) && coder == ActiveSupport::JSON)
       if cb.nil? && default_coder
         # Fast path: pure native C pub/sub (hibernatable, zero-copy fan-out!)
-        engine.subscribe(conn_id, broadcasting.to_s, @identifier)
+        target.subscribe(conn_id, broadcasting.to_s, @identifier)
       else
         # Custom Ruby callback or coder: pin channel in Ruby for 100% compatibility
         @coax_pinned = true
-        engine.subscribe_pinned(conn_id, broadcasting.to_s, @identifier, cb, coder)
+        target.subscribe_pinned(conn_id, broadcasting.to_s, @identifier, cb, coder)
       end
     end
 
     def stream_for(model, callback = nil, coder: nil, &block)
-      engine = instance_variable_get(:@coax_engine)
+      target = instance_variable_get(:@coax_engine) || instance_variable_get(:@coax_reactor)
       conn_id = instance_variable_get(:@coax_conn_id)
-      return super unless engine && conn_id
+      return super unless target && conn_id
 
       broadcasting =
         if self.class.respond_to?(:broadcasting_for)
@@ -256,28 +264,28 @@ module Coax
     end
 
     def stop_stream_from(broadcasting)
-      engine = instance_variable_get(:@coax_engine)
+      target = instance_variable_get(:@coax_engine) || instance_variable_get(:@coax_reactor)
       conn_id = instance_variable_get(:@coax_conn_id)
-      return super unless engine && conn_id
+      return super unless target && conn_id
 
-      engine.unsubscribe(conn_id, broadcasting.to_s, @identifier)
+      target.unsubscribe(conn_id, broadcasting.to_s, @identifier)
     end
 
     def stop_all_streams
-      engine = instance_variable_get(:@coax_engine)
+      target = instance_variable_get(:@coax_engine) || instance_variable_get(:@coax_reactor)
       conn_id = instance_variable_get(:@coax_conn_id)
-      return super unless engine && conn_id
+      return super unless target && conn_id
 
-      engine.unsubscribe_identifier(conn_id, @identifier)
+      target.unsubscribe_identifier(conn_id, @identifier)
     end
 
     def transmit(data = nil, via: nil, **kwargs)
       payload = data.nil? ? kwargs : data
-      engine = instance_variable_get(:@coax_engine)
+      target = instance_variable_get(:@coax_engine) || instance_variable_get(:@coax_reactor)
       conn_id = instance_variable_get(:@coax_conn_id)
-      return super(payload, via: via) unless engine && conn_id
+      return super(payload, via: via) unless target && conn_id
 
-      engine.send_text(conn_id, JSON.generate(identifier: @identifier, message: payload))
+      target.send_text(conn_id, JSON.generate(identifier: @identifier, message: payload))
     end
 
     def reject

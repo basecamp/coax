@@ -7,6 +7,7 @@ module Coax
     OPTION_NAMES = %i[
       enabled
       worker_threads
+      ractor_workers
       heartbeat_interval_ms
       max_write_queue_bytes
       max_frame_size
@@ -37,6 +38,7 @@ module Coax
 
       @enabled = true
       @worker_threads = 4
+      @ractor_workers = 0 # Opt-in: set > 0 (e.g. Etc.nprocessors) for `ractor_safe!` channels
       @heartbeat_interval_ms = 3_000
       @max_write_queue_bytes = 512 * 1024
       @max_frame_size = 1024 * 1024

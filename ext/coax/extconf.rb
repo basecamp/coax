@@ -8,6 +8,8 @@ if RbConfig::CONFIG["CC"] =~ /gcc|clang|cc/
   $LDFLAGS << " -pthread" unless RbConfig::CONFIG["host_os"] =~ /mswin|mingw|cygwin/
 end
 
+have_func("rb_ext_ractor_safe", "ruby.h")
+
 # Select platform reactor backend
 host_os = RbConfig::CONFIG["host_os"]
 case host_os
