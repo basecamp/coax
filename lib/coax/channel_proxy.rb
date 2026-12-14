@@ -152,7 +152,8 @@ module Coax
     private
 
     def parse_identifier(str)
-      JSON.parse(str)
+      parsed = JSON.parse(str)
+      parsed.is_a?(Hash) && parsed.respond_to?(:with_indifferent_access) ? parsed.with_indifferent_access : parsed
     rescue JSON::ParserError
       nil
     end

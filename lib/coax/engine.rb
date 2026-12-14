@@ -137,11 +137,18 @@ module Coax
         return [-1, {}, []]
       end
 
+      # Snapshot Rack env before returning [-1, {}, []] so Puma recycling `env`
+      # cannot wipe headers/cookies before the worker thread runs `connect`.
+      env_snapshot = env.dup
+      env_snapshot.delete("rack.hijack")
+      env_snapshot.delete("rack.hijack_io")
+      env_snapshot.delete("puma.socket")
+
       record = ConnectionRecord.new(
         conn_id: conn_id,
         engine: self,
         connection_class: connection_class,
-        env: env,
+        env: env_snapshot,
         protocol: protocol,
         server: server
       )
@@ -163,11 +170,18 @@ module Coax
         return nil
       end
 
+      # Snapshot Rack env before returning [-1, {}, []] so Puma recycling `env`
+      # cannot wipe headers/cookies before the worker thread runs `connect`.
+      env_snapshot = env.dup
+      env_snapshot.delete("rack.hijack")
+      env_snapshot.delete("rack.hijack_io")
+      env_snapshot.delete("puma.socket")
+
       record = ConnectionRecord.new(
         conn_id: conn_id,
         engine: self,
         connection_class: connection_class,
-        env: env,
+        env: env_snapshot,
         protocol: protocol,
         server: server
       )
@@ -302,7 +316,11 @@ module Coax
         begin
           conn_obj.connect if conn_obj.respond_to?(:connect)
           rejected = false
-        rescue StandardError
+        rescue StandardError => e
+          unless defined?(ActionCable::Connection::Authorization::UnauthorizedError) &&
+                 e.is_a?(ActionCable::Connection::Authorization::UnauthorizedError)
+            log_warn("Connection#connect raised #{e.class}: #{e.message}")
+          end
           rejected = true
         end
       end

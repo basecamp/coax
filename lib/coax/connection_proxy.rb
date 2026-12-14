@@ -3,6 +3,36 @@
 require "json"
 
 module Coax
+  # Lightweight socket facade for Rails 8.2+ ActionCable::Connection::Base
+  # which delegates :env, :request, :protocol, :perform_work to @socket.
+  class SocketFacade
+    attr_reader :env, :request, :protocol, :logger
+
+    def initialize(record, env:, request:, protocol:, logger:)
+      @record = record
+      @env = env
+      @request = request
+      @protocol = protocol
+      @logger = logger
+    end
+
+    def transmit(cable_message)
+      @record.transmit(cable_message)
+    end
+
+    def close(reason: nil, reconnect: true)
+      @record.close(reason: reason, reconnect: reconnect)
+    end
+
+    def alive?
+      !@record.closed?
+    end
+
+    def perform_work(receiver, method, *args)
+      receiver.public_send(method, *args)
+    end
+  end
+
   # Lightweight connection record implementing ActionCable::Connection::Base semantics
   # with Tier 1 automatic Rack `env` stripping after `connect` finishes.
   class ConnectionRecord
@@ -85,6 +115,11 @@ module Coax
         conn = @connection_class.allocate
         conn.instance_variable_set(:@server, server)
         conn.instance_variable_set(:@env, env)
+        req = if defined?(ActionDispatch::Request) && env
+                req_env = (defined?(Rails.application) && Rails.application) ? Rails.application.env_config.merge(env) : env
+                ActionDispatch::Request.new(req_env)
+              end
+        conn.instance_variable_set(:@request, req) if req
         conn.instance_variable_set(:@coder, ActiveSupport::JSON) if defined?(ActiveSupport::JSON)
         conn.instance_variable_set(:@protocol, @protocol)
         conn.instance_variable_set(:@coax_record, self)
@@ -92,6 +127,7 @@ module Coax
                  Coax.configuration.logger ||
                  (defined?(Logger) ? Logger.new(IO::NULL) : nil)
         conn.instance_variable_set(:@logger, logger)
+        conn.instance_variable_set(:@socket, SocketFacade.new(self, env: env, request: req, protocol: @protocol, logger: logger))
         @identifiers.each do |k, v|
           conn.instance_variable_set(:"@#{k}", v)
         end

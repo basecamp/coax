@@ -95,6 +95,23 @@ end
 
 *(Pure-Ruby compute like recursive `fib(33)` across 8 Ractors also scales **5.74x faster** on Ruby 4.0.10.)*
 
+## Benchmark: Real ONCE Campfire (`once-campfire-verification` Rust `loadgen cable`)
+
+Measured against unmodified [basecamp/once-campfire](https://github.com/basecamp/once-campfire) (Rails 8.2.0.alpha, Ruby 4.0.10 +YJIT, Puma 8.0.5, Redis, SQLite) using `once-campfire-verification`'s compiled Rust `loadgen cable` binary and methodology (CPUs `8-11` for server, CPUs `12-15` for `loadgen`, `/tmp` fixture DB, validated by `bench/check_sample.rb cable`): **250 concurrent clients × 6 real Campfire channels = 1,500 live subscriptions**, 20 paced latency messages + 5s saturated 4-poster burst:
+
+| Metric (`once-campfire`, 250 clients × 6 channels) | Stock ActionCable | **Coax** | Improvement |
+|---|---:|---:|---:|
+| **Ready / Failed clients** | 250 / 0 | **250 / 0** | **100% parity** |
+| **Connect + subscribe time** | 0.83 s | **0.69 s** | **1.20x faster** |
+| **Server RSS delta** | 198.8 MB | **74.4 MB** | **2.67x less RAM** |
+| **Server Peak RSS** | 404.8 MB | **281.1 MB** | **123.7 MB saved** |
+| **Paced fan-out latency p50 (all 250 clients)** | 22.98 ms | **13.27 ms** | **1.73x faster** |
+| **Paced fan-out latency p90 (all 250 clients)** | 41.09 ms | **18.61 ms** | **2.21x faster** |
+| **Saturated HTTP `POST /messages`** | 49.9 posts/s | **168.2 posts/s** | **3.37x higher** |
+| **Saturated WebSocket fan-out** | 12,440 frames/s | **42,034 frames/s** | **3.38x higher** |
+| **Saturated delivery latency p50 (all clients)** | 87.04 ms | **24.78 ms** | **3.51x faster** |
+| **Saturated delivery latency p99 (all clients)** | 425.47 ms | **156.67 ms** | **2.72x faster** |
+
 ## Benchmark: Real Rails 8.1 + Puma 8.1 (`async` / `redis` / `solid_cable`)
 
 Measured on Ruby 4.0.10, Rails 8.1.4.1, Puma 8.1.4, Redis 6.1, and SolidCable 4.1 (`CLIENTS=1000 BROADCASTS=10 ruby bench/rails_adapters_bench.rb`) against the dummy Rails app in [test/dummy/app.rb](test/dummy/app.rb) with 1,000 concurrent HTTP/1.1 WebSocket clients subscribed to `ChatChannel`:
