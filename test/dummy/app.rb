@@ -9,11 +9,38 @@ require "active_record/railtie" if ENV["ADAPTER"] == "solid_cable"
 require "digest"
 require "json"
 
-USE_COAX = ENV.fetch("COAX", "1") == "1"
-ADAPTER  = ENV.fetch("ADAPTER", "async")
+USE_COAX     = ENV.fetch("COAX", "1") == "1"
+ADAPTER      = ENV.fetch("ADAPTER", "async")
+CHECK_ORIGIN = ENV.fetch("CHECK_ORIGIN", "0") == "1"
 
 require "solid_cable" if ADAPTER == "solid_cable"
 require "coax" if USE_COAX
+
+module DummyEvents
+  @mutex = Mutex.new
+  @list = []
+
+  class << self
+    def record(kind, payload = {})
+      @mutex.synchronize { @list << { kind: kind.to_s }.merge(payload) }
+    end
+
+    def all
+      @mutex.synchronize { @list.dup }
+    end
+
+    def clear!
+      @mutex.synchronize { @list.clear }
+    end
+  end
+end
+
+# Minimal ActiveModel-like object for testing `stream_for` / `broadcast_to`
+DummyRoom = Struct.new(:id) do
+  def to_gid_param
+    "dummy_room_#{id}"
+  end
+end
 
 module Dummy
   class Application < Rails::Application
@@ -22,15 +49,22 @@ module Dummy
     config.eager_load = false
     config.secret_key_base = "coax_dummy_secret_key_base_0123456789abcdef0123456789abcdef"
     config.hosts.clear
+    config.action_controller.allow_forgery_protection = false
     config.logger = Logger.new(IO::NULL)
     config.log_level = :fatal
-    config.action_cable.disable_request_forgery_protection = true
     config.action_cable.logger = Logger.new(IO::NULL)
+
+    if CHECK_ORIGIN
+      config.action_cable.disable_request_forgery_protection = false
+      config.action_cable.allowed_request_origins = ["http://allowed.test", %r{\Ahttp://127\.0\.0\.1:\d+\z}]
+    else
+      config.action_cable.disable_request_forgery_protection = true
+    end
 
     cable_cfg =
       case ADAPTER
       when "redis"
-        { "adapter" => "redis", "url" => ENV.fetch("REDIS_URL", "redis://127.0.0.1:6379/0") }
+        { "adapter" => "redis", "url" => ENV.fetch("REDIS_URL", "redis://127.0.0.1:6379/0"), "channel_prefix" => "coax_test" }
       when "solid_cable"
         { "adapter" => "solid_cable", "polling_interval" => "0.01.seconds", "message_retention" => "1.hour" }
       else
@@ -41,15 +75,18 @@ module Dummy
     if USE_COAX
       config.coax.worker_threads = 4
       config.coax.ractor_workers = ENV.fetch("RACTOR_WORKERS", "2").to_i
-      config.coax.heartbeat_interval_ms = 60_000
+      config.coax.heartbeat_interval_ms = ENV.fetch("HEARTBEAT_MS", "60000").to_i
       config.coax.max_pending_handshakes = 20_000
     end
 
     routes.append do
       mount ActionCable.server => "/cable"
-      get  "/health"    => "bench#health"
-      get  "/stats"     => "bench#stats"
-      post "/broadcast" => "bench#broadcast"
+      get  "/health"       => "bench#health"
+      post "/login"        => "bench#login"
+      get  "/stats"        => "bench#stats"
+      get  "/events"       => "bench#events"
+      post "/events/clear" => "bench#clear_events"
+      post "/broadcast"    => "bench#broadcast"
     end
   end
 end
@@ -64,9 +101,13 @@ module ApplicationCable
     identified_by :current_user_id
 
     def connect
-      uid = env["HTTP_X_USER_ID"] || request.params["user_id"] || "anon"
+      uid = cookies.signed[:session_user] || env["HTTP_X_USER_ID"] || request.params[:user_id] || "anon"
       reject_unauthorized_connection if uid == "banned"
       self.current_user_id = uid
+    end
+
+    def disconnect
+      DummyEvents.record(:disconnect, user: current_user_id)
     end
   end
 
@@ -74,21 +115,29 @@ module ApplicationCable
   end
 end
 
-# 1. Stateless channel -> hibernates automatically in Coax (Tier 2)
+# 1. Stateless channel (uses symbol params[:room], speak, 0-arity ping_zero, default receive)
 class ChatChannel < ApplicationCable::Channel
   def subscribed
-    if params["room"] == "forbidden"
+    if params[:room] == "forbidden"
       reject
       return
     end
-    stream_from "chat_#{params['room']}"
+    stream_from "chat_#{params[:room]}"
   end
 
   def speak(data)
-    ActionCable.server.broadcast("chat_#{params['room']}", {
+    ActionCable.server.broadcast("chat_#{params[:room]}", {
       text: data["text"],
       from: current_user_id
     })
+  end
+
+  def ping_zero
+    transmit(pong: true, user: current_user_id)
+  end
+
+  def receive(data)
+    transmit(received_raw: data["payload"], user: current_user_id)
   end
 end
 
@@ -104,17 +153,82 @@ class CounterChannel < ApplicationCable::Channel
   end
 end
 
-# 3. Custom stream_from Ruby callback -> auto-pins in Ruby
+# 3. Starts hibernated, promotes to pinned mid-session when an RPC sets an ivar
+class PromotableChannel < ApplicationCable::Channel
+  def subscribed
+    stream_from "promotable_#{params[:id]}"
+  end
+
+  def set_memo(data)
+    @memo = data["value"]
+    transmit(memo: @memo)
+  end
+
+  def get_memo
+    transmit(memo: @memo)
+  end
+end
+
+# 4. Custom stream_from Ruby callback -> auto-pins in Ruby
 class TransformChannel < ApplicationCable::Channel
   def subscribed
-    stream_from("transform_#{params['id']}") do |payload|
+    stream_from("transform_#{params[:id]}") do |payload|
       data = payload.is_a?(String) ? JSON.parse(payload) : payload
       transmit(doubled: data["v"].to_i * 2)
     end
   end
 end
 
-# 4. Opt-in parallel Ractor channel -> runs off main Ractor when Coax Ractors enabled
+# 5. Stateless channel with ActiveSupport on_subscribe / on_unsubscribe callbacks (Campfire PresenceChannel pattern)
+class PresenceCallbackChannel < ApplicationCable::Channel
+  on_subscribe   :mark_online,  unless: :subscription_rejected?
+  on_unsubscribe :mark_offline, unless: :subscription_rejected?
+
+  def subscribed
+    if params[:room_id].to_s == "0"
+      reject
+      return
+    end
+    stream_from "presence_#{params[:room_id]}"
+  end
+
+  private
+
+  def mark_online
+    DummyEvents.record(:on_subscribe, user: current_user_id, room_id: params[:room_id])
+  end
+
+  def mark_offline
+    DummyEvents.record(:on_unsubscribe, user: current_user_id, room_id: params[:room_id])
+  end
+end
+
+# 6. Multi-stream channel testing stop_stream_from & stop_all_streams
+class MultiStreamChannel < ApplicationCable::Channel
+  def subscribed
+    stream_from "multi_a_#{params[:id]}"
+    stream_from "multi_b_#{params[:id]}"
+  end
+
+  def drop_a
+    stop_stream_from "multi_a_#{params[:id]}"
+    transmit(dropped: "a")
+  end
+
+  def drop_all
+    stop_all_streams
+    transmit(dropped: "all")
+  end
+end
+
+# 7. Model-based stream_for / broadcast_to
+class ModelStreamChannel < ApplicationCable::Channel
+  def subscribed
+    stream_for DummyRoom.new(params[:id])
+  end
+end
+
+# 8. Opt-in parallel Ractor channel -> runs off main Ractor when Coax Ractors enabled
 class ComputeChannel < ApplicationCable::Channel
   ractor_safe! if respond_to?(:ractor_safe!)
 
@@ -133,9 +247,17 @@ class ComputeChannel < ApplicationCable::Channel
   end
 end
 
-class BenchController < ActionController::API
+class BenchController < ActionController::Base
+  skip_forgery_protection
+
   def health
     render json: { ok: true, coax: USE_COAX, adapter: ADAPTER }
+  end
+
+  def login
+    body = JSON.parse(request.raw_post)
+    cookies.signed[:session_user] = body["user_id"]
+    render json: { ok: true, user_id: body["user_id"] }
   end
 
   def stats
@@ -148,9 +270,24 @@ class BenchController < ActionController::API
     }
   end
 
+  def events
+    render json: { events: DummyEvents.all }
+  end
+
+  def clear_events
+    DummyEvents.clear!
+    render json: { ok: true }
+  end
+
   def broadcast
     body = JSON.parse(request.raw_post)
-    ActionCable.server.broadcast(body["stream"], body["payload"])
+    if body["model_id"]
+      ModelStreamChannel.broadcast_to(DummyRoom.new(body["model_id"]), body["payload"])
+    elsif body["raw"]
+      ActionCable.server.broadcast(body["stream"], body["raw"], coder: nil)
+    else
+      ActionCable.server.broadcast(body["stream"], body["payload"])
+    end
     render json: { ok: true }
   end
 end

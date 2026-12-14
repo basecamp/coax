@@ -33,6 +33,13 @@ module Coax
     end
   end
 
+  # Minimal subscriptions facade so ActionCable::Channel::Base#reject_subscription
+  # (`connection.subscriptions.remove_subscription(self)`) succeeds cleanly.
+  class SubscriptionsFacade
+    def remove_subscription(_channel); end
+    def unsubscribe_from_all; end
+  end
+
   # Lightweight connection record implementing ActionCable::Connection::Base semantics
   # with Tier 1 automatic Rack `env` stripping after `connect` finishes.
   class ConnectionRecord
@@ -127,6 +134,7 @@ module Coax
                  Coax.configuration.logger ||
                  (defined?(Logger) ? Logger.new(IO::NULL) : nil)
         conn.instance_variable_set(:@logger, logger)
+        conn.instance_variable_set(:@subscriptions, SubscriptionsFacade.new)
         conn.instance_variable_set(:@socket, SocketFacade.new(self, env: env, request: req, protocol: @protocol, logger: logger))
         @identifiers.each do |k, v|
           conn.instance_variable_set(:"@#{k}", v)

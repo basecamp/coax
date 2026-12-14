@@ -43,6 +43,7 @@ module Coax
       channel = instantiate_channel(channel_class, conn_obj, identifier_str, params, record.conn_id)
 
       rejected = false
+      raised = false
       begin
         if channel.respond_to?(:subscribe_to_channel)
           channel.subscribe_to_channel
@@ -53,11 +54,12 @@ module Coax
         end
       rescue StandardError
         rejected = true
+        raised = true
       end
 
       if rejected
         @engine.unsubscribe_identifier(record.conn_id, identifier_str)
-        unless channel.respond_to?(:subscribe_to_channel) && channel.instance_variable_get(:@reject_subscription)
+        if raised || !(channel.respond_to?(:subscribe_to_channel) && channel.instance_variable_get(:@reject_subscription))
           reject_subscription(record, identifier_str)
         end
         return :rejected
@@ -184,7 +186,8 @@ module Coax
       else
         action = data["action"] || "receive"
         if channel.respond_to?(action)
-          channel.public_send(action, data)
+          m = channel.method(action)
+          m.arity == 0 ? channel.public_send(action) : channel.public_send(action, data)
         end
       end
     end
@@ -200,6 +203,9 @@ module Coax
     end
 
     def overrides_unsubscribed?(klass)
+      if klass.respond_to?(:_unsubscribe_callbacks) && !klass._unsubscribe_callbacks.empty?
+        return true
+      end
       return false unless klass.method_defined?(:unsubscribed)
       owner = klass.instance_method(:unsubscribed).owner
       return false if defined?(ActionCable::Channel::Base) && owner == ActionCable::Channel::Base
