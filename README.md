@@ -38,7 +38,7 @@ Coax also comes with its own additional functionality
 
 ##### `retain_env!`
 
-Keep the full Rack `env` hash on a connection class if your app accesses headers or request metadata after `connect`:
+Keep the full Rack `env` hash on a connection class if your app accesses headers or request metadata after `connect`
 
 ```ruby
 class ApplicationCable::Connection < ActionCable::Connection::Base
@@ -48,13 +48,15 @@ end
 
 ##### `pin_channel!`
 
-Force a channel class to remain pinned in Ruby (note that channels with custom instance variables, `stream_from` blocks/coders, `periodically` timers, or `on_unsubscribe` callbacks are already auto-pinned):
+By default, Coax hibernates stateless channels after `subscribed` finishes — letting Ruby GC the `Channel` object while keeping only the subscription in C, and lazily rehydrating it if an action arrives later. Call `pin_channel!` to opt out of hibernation and keep the live Ruby `Channel` instance in memory for the lifetime of the subscription. For example, if it holds external object references or relies on object identity.
 
 ```ruby
 class LiveEditorChannel < ApplicationCable::Channel
   pin_channel!
 end
 ```
+
+Channels with custom instance variables, `stream_from` blocks/coders, `periodically` timers, or `on_unsubscribe` callbacks already get auto-pinned.
 
 Pass `pin_channel! false` in a subclass to opt back into hibernation if a parent class called `pin_channel!`.
 
