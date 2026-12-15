@@ -241,7 +241,7 @@ static void test_reactor_end_to_end(void) {
     assert(r != NULL);
     assert(coax_reactor_start(r) == 0);
 
-    coax_sock_t sv[2];
+    coax_sock_t sv[2] = { COAX_INVALID_SOCK, COAX_INVALID_SOCK };
     assert(coax_test_socketpair(sv) == 0);
 
     coax_buf_t *welcome = coax_ws_frame_buf(COAX_WS_OP_TEXT, "{\"type\":\"welcome\"}", 18);
