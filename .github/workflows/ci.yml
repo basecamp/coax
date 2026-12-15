@@ -50,6 +50,7 @@ jobs:
   test-windows:
     name: Test (windows-latest, Ruby 4.0)
     runs-on: windows-latest
+    timeout-minutes: 5
 
     steps:
       - name: Checkout
@@ -62,4 +63,4 @@ jobs:
           bundler-cache: true
 
       - name: Compile C11 extension and run C + unit tests
-        run: bundle exec rake compile test_c test_fuzz test_unit
+        run: bundle exec rake compile test_c test_fuzz test_unit TESTOPTS="-v"

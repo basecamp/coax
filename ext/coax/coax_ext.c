@@ -162,13 +162,16 @@ static VALUE rb_reactor_add_fd(int argc, VALUE *argv, VALUE self) {
     if (RTEST(vdup)) {
         WSAPROTOCOL_INFOW pinfo;
         if (WSADuplicateSocketW(orig, GetCurrentProcessId(), &pinfo) != 0) {
+            int werr = WSAGetLastError();
             coax_buf_unref(init_buf);
-            rb_raise(rb_eSystemCallError, "WSADuplicateSocketW failed");
+            rb_raise(rb_eRuntimeError, "WSADuplicateSocketW failed (WSA error %d)", werr);
         }
-        fd = WSASocketW(FROM_PROTOCOL_INFO, FROM_PROTOCOL_INFO, FROM_PROTOCOL_INFO, &pinfo, 0, 0);
+        fd = WSASocketW(FROM_PROTOCOL_INFO, FROM_PROTOCOL_INFO, FROM_PROTOCOL_INFO,
+                        &pinfo, 0, WSA_FLAG_OVERLAPPED);
         if (fd == COAX_INVALID_SOCK) {
+            int werr = WSAGetLastError();
             coax_buf_unref(init_buf);
-            rb_raise(rb_eSystemCallError, "WSASocketW failed");
+            rb_raise(rb_eRuntimeError, "WSASocketW failed (WSA error %d)", werr);
         }
     } else {
         fd = orig;

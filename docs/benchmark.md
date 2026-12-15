@@ -99,3 +99,12 @@ Command: `bin/benchmark --cpu 4 --mem 2G --clients 1000 --channels 6 --subscript
 | Delivery latency p50 | 25.4 ms | 7.1 ms (**3.6× faster**) | 7.6 ms (3.3× faster) |
 | Delivery latency p90 | 45.1 ms | 10.3 ms (**4.4× faster**) | 11.8 ms (3.8× faster) |
 | Delivery latency p99 | 99.6 ms | 18.0 ms (5.5× faster) | 16.6 ms (**6.0× faster**) |
+
+## Comparing against AnyCable
+
+To run an apples-to-apples benchmark against `anycable-go` on your own machine (requires Redis and `anycable-go` in `PATH`):
+
+```bash
+bin/benchmark anycable --cpu 1 --mem 1G --clients 1000 --channels 6 --subscriptions 1
+bin/benchmark anycable --cpu 4 --mem 2G --clients 1000 --channels 6 --subscriptions 1
+```
