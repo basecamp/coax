@@ -9,6 +9,7 @@ lib/coax/coax_ext.*
 test/c/test_coax
 test/c/test_coax.exe
 test/c/test_coax_poll
+test/c/test_coax_tsan
 test/c/fuzz_ws
 test/c/fuzz_ws.exe
 Gemfile.lock
