@@ -160,25 +160,17 @@ static VALUE rb_reactor_add_fd(int argc, VALUE *argv, VALUE self) {
         rb_raise(rb_eIOError, "invalid socket handle");
     }
     if (RTEST(vdup)) {
-        WSAPROTOCOL_INFOW pinfo;
-        if (WSADuplicateSocketW(orig, GetCurrentProcessId(), &pinfo) != 0) {
-            int werr = WSAGetLastError();
-            coax_buf_unref(init_buf);
-            rb_raise(rb_eRuntimeError, "WSADuplicateSocketW failed (WSA error %d)", werr);
-        }
-        fd = WSASocketW(FROM_PROTOCOL_INFO, FROM_PROTOCOL_INFO, FROM_PROTOCOL_INFO,
-                        &pinfo, 0, WSA_FLAG_OVERLAPPED);
+        fd = coax_sock_dup(orig);
         if (fd == COAX_INVALID_SOCK) {
-            int werr = WSAGetLastError();
             coax_buf_unref(init_buf);
-            rb_raise(rb_eRuntimeError, "WSASocketW failed (WSA error %d)", werr);
+            rb_raise(rb_eRuntimeError, "coax_sock_dup failed");
         }
     } else {
         fd = orig;
     }
 #else
     if (RTEST(vdup)) {
-        fd = dup(raw_fd);
+        fd = coax_sock_dup(raw_fd);
         if (fd < 0) {
             coax_buf_unref(init_buf);
             rb_sys_fail("dup");

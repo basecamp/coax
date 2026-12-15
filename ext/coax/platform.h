@@ -109,6 +109,7 @@ coax_ssize_t coax_sock_read(coax_sock_t fd, void *buf, size_t len);
 coax_ssize_t coax_sock_write(coax_sock_t fd, const void *buf, size_t len);
 coax_ssize_t coax_sock_writev(coax_sock_t fd, const coax_iov_t *iovs, int count);
 bool coax_sock_would_block(void);
+coax_sock_t coax_sock_dup(coax_sock_t orig);
 
 /* Wakeup helpers */
 int coax_wakeup_init(coax_wakeup_t *w);
