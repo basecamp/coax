@@ -54,23 +54,14 @@ static uint64_t coax_siphash24(const char *src, size_t len, uint64_t k0, uint64_
     return v0 ^ v1 ^ v2 ^ v3;
 }
 
-static void pubsub_seed_hash(coax_pubsub_t *ps) {
+static bool pubsub_seed_hash(coax_pubsub_t *ps) {
     uint64_t keys[2] = {0, 0};
-    bool seeded = false;
-#ifndef _WIN32
-    FILE *f = fopen("/dev/urandom", "rb");
-    if (f) {
-        if (fread(keys, sizeof(uint64_t), 2, f) == 2) seeded = true;
-        fclose(f);
-    }
-#endif
-    if (!seeded) {
-        uint64_t t = coax_monotonic_ms() ^ ((uint64_t)(uintptr_t)ps * 0x9E3779B97F4A7C15ULL);
-        keys[0] = t ^ 0xBF58476D1CE4E5B9ULL;
-        keys[1] = (t * 0x94D049BB133111EBULL) ^ ((uint64_t)(uintptr_t)&keys);
+    if (!coax_random_bytes(keys, sizeof(keys))) {
+        return false;
     }
     ps->hash_k0 = keys[0];
     ps->hash_k1 = keys[1];
+    return true;
 }
 
 static uint64_t pubsub_hash(const coax_pubsub_t *ps, const char *s, size_t len) {
@@ -119,7 +110,9 @@ static char *json_escape_string(const char *src, size_t len, uint32_t *out_len) 
 
 int coax_pubsub_init(coax_pubsub_t *ps) {
     memset(ps, 0, sizeof(*ps));
-    pubsub_seed_hash(ps);
+    if (!pubsub_seed_hash(ps)) {
+        return -1;
+    }
     ps->ident_bucket_count = 1024;
     ps->ident_buckets = (coax_ident_entry_t **)calloc(ps->ident_bucket_count, sizeof(coax_ident_entry_t *));
     ps->stream_bucket_count = 2048;

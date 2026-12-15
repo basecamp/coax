@@ -646,6 +646,11 @@ static void test_pubsub_length_caps_rehash_and_o1_churn(void) {
     }
     assert(ps.total_subscriptions == 0 && ps.stream_count == 0 && ps.ident_count == 0);
 
+    coax_pubsub_t ps2;
+    assert(coax_pubsub_init(&ps2) == 0);
+    assert(ps.hash_k0 != ps2.hash_k0 || ps.hash_k1 != ps2.hash_k1);
+    coax_pubsub_destroy(&ps2);
+
     coax_pubsub_destroy(&ps);
     coax_conn_pool_destroy(&pool);
     printf("  [PASS] test_pubsub_length_caps_rehash_and_o1_churn\n");

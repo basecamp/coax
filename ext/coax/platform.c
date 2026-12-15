@@ -4,8 +4,13 @@
 #include <string.h>
 #include <time.h>
 
+#ifdef _WIN32
+  #include <bcrypt.h>
+#endif
+
 #ifdef __linux__
   #include <sys/eventfd.h>
+  #include <sys/random.h>
 #endif
 
 #ifndef _WIN32
@@ -377,4 +382,49 @@ uint64_t coax_monotonic_ms(void) {
 
 int64_t coax_unix_time_sec(void) {
     return (int64_t)time(NULL);
+}
+
+bool coax_random_bytes(void *buf, size_t len) {
+    if (len == 0) return true;
+    if (!buf) return false;
+#ifdef _WIN32
+    if (len > 0xFFFFFFFFUL) return false;
+    return BCryptGenRandom(NULL, (PUCHAR)buf, (ULONG)len, BCRYPT_USE_SYSTEM_PREFERRED_RNG) == 0;
+#elif defined(__APPLE__) || defined(__FreeBSD__) || defined(__OpenBSD__) || defined(__NetBSD__) || defined(__DragonFly__)
+    arc4random_buf(buf, len);
+    return true;
+#else
+    uint8_t *dst = (uint8_t *)buf;
+    size_t off = 0;
+  #ifdef __linux__
+    while (off < len) {
+        ssize_t n = getrandom(dst + off, len - off, 0);
+        if (n > 0) {
+            off += (size_t)n;
+        } else if (n < 0 && errno == EINTR) {
+            continue;
+        } else if (n < 0 && errno == ENOSYS) {
+            break; /* Old kernel fallback to /dev/urandom */
+        } else {
+            return false;
+        }
+    }
+    if (off == len) return true;
+  #endif
+    int fd = open("/dev/urandom", O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return false;
+    while (off < len) {
+        ssize_t n = read(fd, dst + off, len - off);
+        if (n > 0) {
+            off += (size_t)n;
+        } else if (n < 0 && errno == EINTR) {
+            continue;
+        } else {
+            close(fd);
+            return false;
+        }
+    }
+    close(fd);
+    return true;
+#endif
 }

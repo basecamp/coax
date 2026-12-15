@@ -22,6 +22,7 @@ when /darwin|freebsd|openbsd|netbsd|dragonfly/
 when /mswin|mingw|cygwin/
   $defs << "-DCOAX_BACKEND_POLL=1"
   have_library("ws2_32")
+  have_library("bcrypt")
   backend_src = "reactor_poll.c"
 else
   $defs << "-DCOAX_BACKEND_POLL=1"

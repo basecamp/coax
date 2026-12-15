@@ -26,7 +26,7 @@ end
 def coax_c_flags
   base = "-std=c11 -O1 -g -Wall -Wextra -Werror -Iext/coax"
   if coax_windows?
-    "#{base} -lws2_32"
+    "#{base} -lws2_32 -lbcrypt"
   else
     "#{base} -fsanitize=address,undefined -pthread"
   end

@@ -129,9 +129,10 @@ typedef void *(*coax_thread_fn)(void *);
 int coax_thread_create(coax_thread_t *t, coax_thread_fn fn, void *arg);
 void coax_thread_join(coax_thread_t t);
 
-/* Time helpers */
+/* Time & CSPRNG helpers */
 uint64_t coax_monotonic_ms(void);
 int64_t coax_unix_time_sec(void);
+bool coax_random_bytes(void *buf, size_t len);
 
 /* Portable endian helpers */
 static inline uint16_t coax_read_be16(const uint8_t *p) {
