@@ -191,6 +191,12 @@ static VALUE rb_reactor_add_fd(int argc, VALUE *argv, VALUE self) {
     add_conn_arg_t arg = { .r = r, .fd = fd, .initial_buf = init_buf, .conn_id = 0 };
     rb_thread_call_without_gvl(add_conn_nogvl, &arg, RUBY_UBF_IO, NULL);
     coax_buf_unref(init_buf);
+#ifdef _WIN32
+    fprintf(stderr, "[coax-win-diag] add_fd raw=%d orig=%llu fd=%llu dup=%d cid=%llu init_len=%ld\n",
+            raw_fd, (unsigned long long)orig, (unsigned long long)fd, RTEST(vdup) ? 1 : 0,
+            (unsigned long long)arg.conn_id, NIL_P(vinit) ? -1L : (long)RSTRING_LEN(vinit));
+    fflush(stderr);
+#endif
 
     if (arg.conn_id == 0) return Qnil;
     return ULL2NUM(arg.conn_id);
