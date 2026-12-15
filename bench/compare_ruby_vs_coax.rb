@@ -231,6 +231,7 @@ def run_benchmark(mode)
     srv.close_all
   else
     cfg = Coax::Configuration.new
+    cfg.io_threads = (ENV["IO_THREADS"] || 4).to_i
     cfg.heartbeat_interval_ms = 60_000
     cfg.worker_threads = 4
     cfg.max_pending_handshakes = [N_CLIENTS * 2, 10_000].max

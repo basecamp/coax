@@ -6,6 +6,7 @@ module Coax
   class Configuration
     OPTION_NAMES = %i[
       enabled
+      io_threads
       worker_threads
       ractor_workers
       ractor_default_channels
@@ -42,6 +43,7 @@ module Coax
       @detected_ractorize = false
 
       @enabled = true
+      @io_threads = 1
       @worker_threads = 4
       @ractor_workers = 0 # Opt-in (or auto-enabled when Rails `config.ractorize = true`)
       @ractor_default_channels = false
@@ -77,6 +79,11 @@ module Coax
       @detected_nofile_limit = nofile
       @detected_db_pool_size = pool
       @detected_ractorize = ractorized
+
+      # 0. Native C11 I/O reactor threads: shard connections across multiple cores off-GVL.
+      unless explicit?(:io_threads)
+        @io_threads = [[cpus / 2, 1].max, 4].min
+      end
 
       # 1. Worker threads: respect ActionCable worker_pool_size, capped below DB pool
       #    so ActionCable never starves regular Puma HTTP requests.
@@ -176,6 +183,7 @@ module Coax
 
     def to_reactor_options
       {
+        io_threads: @io_threads,
         max_write_queue_bytes: @max_write_queue_bytes,
         max_frame_size: @max_frame_size,
         heartbeat_interval_ms: @heartbeat_interval_ms,

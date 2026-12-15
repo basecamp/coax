@@ -20,9 +20,11 @@ module Coax
 
       @conn_mutex = Mutex.new
       @connections = {} # conn_id => ConnectionRecord
+      @gate_mutexes = Array.new(16) { Mutex.new }
 
       @pinned_mutex = Mutex.new
       @pinned_listeners = Hash.new { |h, k| h[k] = [] } # stream => [{conn_id:, ident:, cb:, coder:}]
+      @has_pinned_listeners = false
 
       @work_queue = Thread::Queue.new
       @workers = []
@@ -162,7 +164,8 @@ module Coax
         env: env_snapshot,
         protocol: protocol,
         server: server,
-        max_pre_auth_messages: @config.max_pre_auth_messages
+        max_pre_auth_messages: @config.max_pre_auth_messages,
+        state_mutex: @gate_mutexes[conn_id & 15]
       )
       @conn_mutex.synchronize { @connections[conn_id] = record }
       @work_queue.push([:connect, record, server])
@@ -196,7 +199,8 @@ module Coax
         env: env_snapshot,
         protocol: protocol,
         server: server,
-        max_pre_auth_messages: @config.max_pre_auth_messages
+        max_pre_auth_messages: @config.max_pre_auth_messages,
+        state_mutex: @gate_mutexes[conn_id & 15]
       )
       @conn_mutex.synchronize { @connections[conn_id] = record }
       @work_queue.push([:connect, record, server])
@@ -230,6 +234,7 @@ module Coax
       @pinned_mutex.synchronize do
         activated = @pinned_listeners[stream].empty?
         @pinned_listeners[stream] << { conn_id: conn_id, ident: identifier, cb: callback, coder: coder }
+        @has_pinned_listeners = true
       end
       @adapter_bridge.on_stream_activated(stream) if activated
     end
@@ -237,6 +242,7 @@ module Coax
     # Zero-copy native C broadcast + optional pinned Ruby callbacks
     def broadcast_raw(stream, json_payload)
       @reactor.broadcast(stream, json_payload)
+      return unless @has_pinned_listeners
 
       listeners = @pinned_mutex.synchronize { @pinned_listeners[stream].dup }
       return if listeners.empty?

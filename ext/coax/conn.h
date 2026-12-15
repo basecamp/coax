@@ -44,14 +44,20 @@ typedef struct coax_conn {
     coax_ws_parser_t parser;
 } coax_conn_t;
 
+static inline uint64_t coax_conn_id_with_shard(uint8_t shard, const coax_conn_t *c) {
+    return ((uint64_t)shard << 56) | (((uint64_t)(c->generation & 0xFFFFFFU)) << 32) | (uint64_t)c->slot;
+}
 static inline uint64_t coax_conn_id(const coax_conn_t *c) {
-    return ((uint64_t)c->generation << 32) | (uint64_t)c->slot;
+    return coax_conn_id_with_shard(0, c);
+}
+static inline uint8_t coax_conn_id_shard(uint64_t id) {
+    return (uint8_t)(id >> 56);
 }
 static inline uint32_t coax_conn_id_slot(uint64_t id) {
     return (uint32_t)(id & 0xFFFFFFFFULL);
 }
 static inline uint32_t coax_conn_id_gen(uint64_t id) {
-    return (uint32_t)(id >> 32);
+    return (uint32_t)((id >> 32) & 0xFFFFFFULL);
 }
 
 /* Slab pool for coax_conn_t with O(1) slot+generation lookup */
@@ -84,6 +90,10 @@ void coax_conn_free(coax_conn_pool_t *pool, coax_conn_t *c);
 
 /* Write queue operations */
 bool coax_conn_enqueue(coax_conn_pool_t *pool, coax_conn_t *c, coax_buf_t *buf);
+bool coax_conn_enqueue_offset(coax_conn_pool_t *pool, coax_conn_t *c, coax_buf_t *buf, uint32_t offset);
+/* Zero-alloc fast path: writes directly when wq is empty; queues remainder on EAGAIN.
+ * Returns: 0 = fully written (no alloc!), 1 = queued/partial, -1 = error, -2 = slow-consumer cap */
+int coax_conn_send_fast(coax_conn_pool_t *pool, coax_conn_t *c, coax_buf_t *buf);
 void coax_conn_clear_wq(coax_conn_t *c);
 
 /* Flush write queue using writev/WSASend. Returns: 0 = drained, 1 = would_block, -1 = error */

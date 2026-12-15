@@ -15,6 +15,7 @@ module Coax
       @adapter = pubsub_adapter
       @mutex = Mutex.new
       @upstream_callbacks = {}
+      @stream_shard_counts = Hash.new(0)
     end
 
     attr_accessor :adapter
@@ -35,10 +36,11 @@ module Coax
       end
     end
 
-    # Invoked when C reactor reports a stream transitioned 0 -> 1 local subscribers
+    # Invoked when a C reactor shard reports a stream transitioned 0 -> 1 local subscribers
     def on_stream_activated(stream)
       return if async_adapter?
       @mutex.synchronize do
+        @stream_shard_counts[stream] += 1
         return if @upstream_callbacks.key?(stream)
         cb = ->(payload) {
           json = payload.is_a?(String) ? payload : JSON.generate(payload)
@@ -49,10 +51,16 @@ module Coax
       end
     end
 
-    # Invoked when C reactor reports a stream transitioned 1 -> 0 local subscribers
+    # Invoked when a C reactor shard reports a stream transitioned 1 -> 0 local subscribers
     def on_stream_deactivated(stream)
       return if async_adapter?
       @mutex.synchronize do
+        cnt = @stream_shard_counts[stream] - 1
+        if cnt > 0
+          @stream_shard_counts[stream] = cnt
+          return
+        end
+        @stream_shard_counts.delete(stream)
         cb = @upstream_callbacks.delete(stream)
         @adapter.unsubscribe(stream, cb) if cb
       end

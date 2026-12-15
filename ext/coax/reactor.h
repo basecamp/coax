@@ -45,6 +45,7 @@ typedef struct coax_event {
 } coax_event_t;
 
 typedef struct {
+    uint32_t io_threads;
     uint32_t max_write_queue_bytes;
     uint32_t max_frame_size;
     uint32_t heartbeat_interval_ms;

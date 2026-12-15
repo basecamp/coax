@@ -129,15 +129,15 @@ Measured on Ruby 4.0.10, Rails 8.1.4.1, Puma 8.1.4, Redis 6.1, and SolidCable 4.
 
 ## Benchmark: Isolated Server Memory & Fan-Out (10,000 Clients)
 
-Measured on Ruby 3.4 (x86_64 Linux) via `CLIENTS=10000 BROADCASTS=20 ruby bench/compare_ruby_vs_coax.rb` — **10,000 concurrent loopback TCP WebSocket clients** subscribed to a shared room, 20 broadcasts (**200,000 end-to-end WebSocket deliveries**), with server and client driver in isolated processes so `VmRSS` reflects server-side memory only:
+Measured on Ruby 4.0.10 (x86_64 Linux) via `CLIENTS=10000 BROADCASTS=20 IO_THREADS=4 ruby bench/compare_ruby_vs_coax.rb` — **10,000 concurrent loopback TCP WebSocket clients** subscribed to a shared room, 20 broadcasts (**200,000 end-to-end WebSocket deliveries**), with server and client driver in isolated processes so `VmRSS` reflects server-side memory only:
 
-| Metric | Plain Ruby (minimal) | Coax (C11 + Hibernation) | Improvement |
+| Metric | Plain Ruby (minimal) | Coax (4 C11 Shards + Hibernation) | Improvement |
 |---|---:|---:|---:|
-| **Server RSS / connection** | 8.49 KB | **1.83 KB** | **4.6x less RAM** |
-| **Total server RSS (10,000 conns)** | 82.89 MB | **17.92 MB** | **4.6x smaller** |
+| **Server RSS / connection** | 8.39 KB | **2.18 KB** | **3.9x less RAM** |
+| **Total server RSS (10,000 conns)** | 81.98 MB | **21.27 MB** | **3.9x smaller** |
 | **Live Ruby GC objects / connection** | 21 objs | **6 objs** | **3.5x fewer GC objects** |
-| **Broadcast latency (10,000 clients)** | 67.78 ms | **38.02 ms** | **1.8x faster** |
-| **End-to-end broadcast throughput** | 147,530 msg/s | **263,036 msg/s** | **1.8x higher** |
+| **Broadcast latency (10,000 clients)** | 59.92 ms | **11.97 ms** | **5.0x faster** |
+| **End-to-end broadcast throughput** | 166,899 msg/s | **835,117 msg/s** | **5.0x higher** |
 
 *Notes:*
 - *`sizeof(coax_conn_t)` in C is **256 bytes** with **0 bytes** of idle read buffer and **1** interned identifier shared across all 10,000 clients.*

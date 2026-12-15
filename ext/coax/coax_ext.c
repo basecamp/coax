@@ -69,7 +69,8 @@ static VALUE rb_reactor_initialize(int argc, VALUE *argv, VALUE self) {
     memset(&cfg, 0, sizeof(cfg));
 
     VALUE v;
-    if (!NIL_P(v = opt_fetch(opts, "max_write_queue_bytes"))) cfg.max_write_queue_bytes = NUM2UINT(v);
+    if (!NIL_P(v = opt_fetch(opts, "io_threads")))                      cfg.io_threads = NUM2UINT(v);
+    if (!NIL_P(v = opt_fetch(opts, "max_write_queue_bytes")))           cfg.max_write_queue_bytes = NUM2UINT(v);
     if (!NIL_P(v = opt_fetch(opts, "max_frame_size")))        cfg.max_frame_size = NUM2UINT(v);
     if (!NIL_P(v = opt_fetch(opts, "heartbeat_interval_ms"))) cfg.heartbeat_interval_ms = NUM2UINT(v);
     if (!NIL_P(v = opt_fetch(opts, "max_connects_per_sec")))            cfg.max_connects_per_sec = NUM2DBL(v);

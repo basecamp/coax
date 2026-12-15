@@ -116,7 +116,7 @@ void coax_conn_free(coax_conn_pool_t *pool, coax_conn_t *c) {
     }
 
     c->state = COAX_CONN_STATE_FREE;
-    c->generation++;
+    c->generation = (c->generation + 1U) & 0xFFFFFFU;
     if (c->generation == 0) c->generation = 1;
 
     if (pool->free_count == pool->free_cap) {
@@ -133,10 +133,11 @@ void coax_conn_free(coax_conn_pool_t *pool, coax_conn_t *c) {
     if (pool->active_count > 0) pool->active_count--;
 }
 
-bool coax_conn_enqueue(coax_conn_pool_t *pool, coax_conn_t *c, coax_buf_t *buf) {
-    if (!c || !buf || c->state == COAX_CONN_STATE_FREE) return false;
-    if (buf->len > pool->max_write_queue_bytes ||
-        c->wq_bytes > pool->max_write_queue_bytes - buf->len) {
+bool coax_conn_enqueue_offset(coax_conn_pool_t *pool, coax_conn_t *c, coax_buf_t *buf, uint32_t offset) {
+    if (!c || !buf || c->state == COAX_CONN_STATE_FREE || offset >= buf->len) return false;
+    uint32_t rem = buf->len - offset;
+    if (rem > pool->max_write_queue_bytes ||
+        c->wq_bytes > pool->max_write_queue_bytes - rem) {
         pool->slow_consumer_drops++;
         return false;
     }
@@ -144,15 +145,38 @@ bool coax_conn_enqueue(coax_conn_pool_t *pool, coax_conn_t *c, coax_buf_t *buf) 
     if (!node) return false;
     node->next = NULL;
     node->buf = coax_buf_ref(buf);
-    node->offset = 0;
+    node->offset = offset;
     if (c->wq_tail) {
         c->wq_tail->next = node;
     } else {
         c->wq_head = node;
     }
     c->wq_tail = node;
-    c->wq_bytes += buf->len;
+    c->wq_bytes += rem;
     return true;
+}
+
+bool coax_conn_enqueue(coax_conn_pool_t *pool, coax_conn_t *c, coax_buf_t *buf) {
+    return coax_conn_enqueue_offset(pool, c, buf, 0);
+}
+
+int coax_conn_send_fast(coax_conn_pool_t *pool, coax_conn_t *c, coax_buf_t *buf) {
+    if (!c || !buf || c->state == COAX_CONN_STATE_FREE) return -1;
+    if (c->wq_head == NULL) {
+        /* Fast path: 0 malloc, 0 free, 0 atomic refcnt ops when socket accepts the frame! */
+        coax_ssize_t sent = coax_sock_write(c->fd, buf->data, buf->len);
+        if (sent == (coax_ssize_t)buf->len) {
+            return 0;
+        }
+        if (sent < 0) {
+            if (!coax_sock_would_block()) return -1;
+            sent = 0;
+        }
+        return coax_conn_enqueue_offset(pool, c, buf, (uint32_t)sent) ? 1 : -2;
+    }
+    if (!coax_conn_enqueue_offset(pool, c, buf, 0)) return -2;
+    int res = coax_conn_flush(c);
+    return res;
 }
 
 int coax_conn_flush(coax_conn_t *c) {

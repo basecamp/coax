@@ -49,7 +49,7 @@ module Coax
     attr_reader :pinned_channels, :hibernated_identifiers
     attr_accessor :env_stripped, :beat_connection
 
-    def initialize(conn_id:, engine:, connection_class:, env:, protocol:, server: nil, max_pre_auth_messages: MAX_PRE_AUTH_BUFFER)
+    def initialize(conn_id:, engine:, connection_class:, env:, protocol:, server: nil, max_pre_auth_messages: MAX_PRE_AUTH_BUFFER, state_mutex: nil)
       @conn_id = conn_id
       @engine = engine
       @connection_class = connection_class
@@ -61,7 +61,7 @@ module Coax
       @hibernated_identifiers = {} # identifier_str => channel_class (dehydrated!)
       @env_stripped = false
       @beat_connection = nil
-      @state_mutex = Mutex.new
+      @state_mutex = state_mutex || Mutex.new
       @connected = false
       @closed = false
       @max_pre_auth_messages = max_pre_auth_messages.to_i > 0 ? max_pre_auth_messages.to_i : MAX_PRE_AUTH_BUFFER
