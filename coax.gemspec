@@ -23,7 +23,7 @@ Gem::Specification.new do |spec|
 
   spec.files = Dir.glob("lib/**/*.rb") +
                Dir.glob("ext/coax/**/*.{c,h,rb}") +
-               %w[LICENSE README.md]
+               %w[LICENSE]
   spec.require_paths = ["lib"]
   spec.extensions = ["ext/coax/extconf.rb"]
 
