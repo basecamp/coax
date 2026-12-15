@@ -154,7 +154,25 @@ static VALUE rb_reactor_add_fd(int argc, VALUE *argv, VALUE self) {
 
     coax_sock_t fd;
 #ifdef _WIN32
-    fd = (coax_sock_t)_get_osfhandle(raw_fd);
+    coax_sock_t orig = (coax_sock_t)_get_osfhandle(raw_fd);
+    if (orig == COAX_INVALID_SOCK) {
+        coax_buf_unref(init_buf);
+        rb_raise(rb_eIOError, "invalid socket handle");
+    }
+    if (RTEST(vdup)) {
+        WSAPROTOCOL_INFOW pinfo;
+        if (WSADuplicateSocketW(orig, GetCurrentProcessId(), &pinfo) != 0) {
+            coax_buf_unref(init_buf);
+            rb_raise(rb_eSystemCallError, "WSADuplicateSocketW failed");
+        }
+        fd = WSASocketW(FROM_PROTOCOL_INFO, FROM_PROTOCOL_INFO, FROM_PROTOCOL_INFO, &pinfo, 0, 0);
+        if (fd == COAX_INVALID_SOCK) {
+            coax_buf_unref(init_buf);
+            rb_raise(rb_eSystemCallError, "WSASocketW failed");
+        }
+    } else {
+        fd = orig;
+    }
 #else
     if (RTEST(vdup)) {
         fd = dup(raw_fd);

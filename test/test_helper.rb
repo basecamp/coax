@@ -6,7 +6,22 @@ require "minitest/autorun"
 require "socket"
 require "json"
 require "securerandom"
+require "rbconfig"
 require "coax"
+
+if RbConfig::CONFIG["host_os"] =~ /mswin|mingw|cygwin/
+  unless defined?(UNIXSocket)
+    class UNIXSocket; end
+  end
+  def UNIXSocket.pair
+    srv = TCPServer.new("127.0.0.1", 0)
+    port = srv.addr[1]
+    cli = TCPSocket.new("127.0.0.1", port)
+    acc = srv.accept
+    srv.close
+    [acc, cli]
+  end
+end
 
 module WsTestHelper
   # Build a masked RFC 6455 client frame

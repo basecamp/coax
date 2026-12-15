@@ -26,10 +26,14 @@ end
 def coax_c_flags
   base = "-std=c11 -O1 -g -Wall -Wextra -Werror -Iext/coax"
   if coax_windows?
-    "#{base} -lws2_32 -lbcrypt"
+    base
   else
     "#{base} -fsanitize=address,undefined -pthread"
   end
+end
+
+def coax_c_libs
+  coax_windows? ? "-lws2_32 -lbcrypt" : ""
 end
 
 desc "Compile the C11 native extension"
@@ -69,7 +73,7 @@ task :test_c do
 
   bin = coax_windows? ? "test/c/test_coax.exe" : "test/c/test_coax"
   srcs = (coax_c_sources(backend) + ["test/c/test_coax.c"]).join(" ")
-  sh "#{cc} #{coax_c_flags} #{srcs} -o #{bin}"
+  sh "#{cc} #{coax_c_flags} #{srcs} -o #{bin} #{coax_c_libs}".strip
   sh(coax_windows? ? bin : "./#{bin}")
 end
 
@@ -104,8 +108,13 @@ task :test_fuzz do
   cc = ENV["CC"] || "cc"
   bin = coax_windows? ? "test/c/fuzz_ws.exe" : "test/c/fuzz_ws"
   srcs = %w[ext/coax/platform.c ext/coax/buf.c ext/coax/ws.c test/c/fuzz_ws.c].join(" ")
-  sh "#{cc} #{coax_c_flags} #{srcs} -o #{bin}"
+  sh "#{cc} #{coax_c_flags} #{srcs} -o #{bin} #{coax_c_libs}".strip
   sh(coax_windows? ? bin : "./#{bin}")
+end
+
+Rake::TestTask.new(:test_unit) do |t|
+  t.libs << "lib" << "test"
+  t.test_files = FileList["test/unit/test_*.rb"]
 end
 
 Rake::TestTask.new(:test_ruby) do |t|

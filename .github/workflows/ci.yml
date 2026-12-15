@@ -62,6 +62,4 @@ jobs:
           bundler-cache: true
 
       - name: Compile C11 extension and run C + unit tests
-        run: |
-          bundle exec rake compile test_c test_fuzz
-          bundle exec ruby -Ilib:test -e 'Dir["test/unit/test_*.rb"].each { |f| require File.expand_path(f) }'
+        run: bundle exec rake compile test_c test_fuzz test_unit

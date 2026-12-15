@@ -408,13 +408,13 @@ static void test_broadcast_slow_consumer_and_epipe_no_uaf(void) {
 #endif
 }
 
+#ifndef _WIN32
 typedef struct {
     coax_reactor_t *r;
     int tid;
 } churn_arg_t;
 
 static void *churn_worker(void *arg) {
-#ifndef _WIN32
     churn_arg_t *a = (churn_arg_t *)arg;
     for (int i = 0; i < 20; i++) {
         int sv[2];
@@ -429,11 +429,9 @@ static void *churn_worker(void *arg) {
         }
         close(sv[1]);
     }
-#else
-    (void)arg;
-#endif
     return NULL;
 }
+#endif
 
 static void test_multishard_concurrent_churn_and_shutdown(void) {
 #ifndef _WIN32
@@ -550,8 +548,8 @@ static void test_close_followed_by_large_header_no_leak(void) {
 #endif
 }
 
-static void *add_conn_race_worker(void *arg) {
 #ifndef _WIN32
+static void *add_conn_race_worker(void *arg) {
     coax_reactor_t *r = (coax_reactor_t *)arg;
     for (int i = 0; i < 30; i++) {
         int sv[2];
@@ -559,11 +557,9 @@ static void *add_conn_race_worker(void *arg) {
         coax_reactor_add_conn(r, sv[0], NULL);
         close(sv[1]);
     }
-#else
-    (void)arg;
-#endif
     return NULL;
 }
+#endif
 
 static void test_add_conn_racing_stop_no_deadlock(void) {
 #ifndef _WIN32
