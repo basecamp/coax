@@ -36,6 +36,17 @@ module Coax
       params = parse_identifier(identifier_str)
       return reject_subscription(record, identifier_str) unless params.is_a?(Hash) && params["channel"]
 
+      limit = @config.max_subscriptions_per_connection.to_i
+      if limit > 0
+        already_sub = record.hibernated_identifiers.key?(identifier_str) || record.pinned_channels.key?(identifier_str)
+        current_subs = record.hibernated_identifiers.size + record.pinned_channels.size
+        if !already_sub && current_subs >= limit
+          logger = @config.logger
+          logger.warn("[Coax] Subscription limit (#{limit}) reached for connection #{record.conn_id}") if logger && logger.respond_to?(:warn)
+          return reject_subscription(record, identifier_str)
+        end
+      end
+
       channel_class = resolve_channel_class(params["channel"])
       return reject_subscription(record, identifier_str) unless channel_class
 

@@ -61,6 +61,7 @@ typedef struct coax_pubsub {
     uint32_t stream_count;
 
     /* Stats */
+    uint32_t max_subs_per_conn;
     uint64_t total_subscriptions;
     uint64_t total_broadcasts;
     uint64_t total_fanout_deliveries;

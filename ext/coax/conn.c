@@ -197,15 +197,17 @@ int coax_conn_flush(coax_conn_t *c) {
     return 0; /* Fully drained */
 }
 
-#define COAX_MAX_SUBS_PER_CONN 1024U
+#define COAX_DEFAULT_MAX_SUBS_PER_CONN 1024U
 
-bool coax_conn_add_sub(coax_conn_t *c, uint32_t stream_id, uint32_t ident_id) {
+bool coax_conn_add_sub(coax_conn_t *c, uint32_t stream_id, uint32_t ident_id, uint32_t max_subs) {
     for (uint16_t i = 0; i < c->sub_count; i++) {
         if (c->subs[i].stream_id == stream_id && c->subs[i].ident_id == ident_id) {
             return true; /* Already subscribed */
         }
     }
-    if (c->sub_count >= COAX_MAX_SUBS_PER_CONN) return false;
+    uint32_t limit = max_subs > 0 ? max_subs : COAX_DEFAULT_MAX_SUBS_PER_CONN;
+    if (limit > 65535U) limit = 65535U;
+    if (c->sub_count >= limit) return false;
     if (c->sub_count == c->sub_cap) {
         uint16_t new_cap = c->sub_cap ? (uint16_t)(c->sub_cap * 2) : 4;
         coax_conn_sub_t *ns = (coax_conn_sub_t *)realloc(c->subs, (size_t)new_cap * sizeof(coax_conn_sub_t));

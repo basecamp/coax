@@ -72,9 +72,11 @@ static VALUE rb_reactor_initialize(int argc, VALUE *argv, VALUE self) {
     if (!NIL_P(v = opt_fetch(opts, "max_write_queue_bytes"))) cfg.max_write_queue_bytes = NUM2UINT(v);
     if (!NIL_P(v = opt_fetch(opts, "max_frame_size")))        cfg.max_frame_size = NUM2UINT(v);
     if (!NIL_P(v = opt_fetch(opts, "heartbeat_interval_ms"))) cfg.heartbeat_interval_ms = NUM2UINT(v);
-    if (!NIL_P(v = opt_fetch(opts, "max_connects_per_sec")))  cfg.max_connects_per_sec = NUM2DBL(v);
-    if (!NIL_P(v = opt_fetch(opts, "max_subscribes_per_sec")))cfg.max_subscribes_per_sec = NUM2DBL(v);
-    if (!NIL_P(v = opt_fetch(opts, "max_pending_handshakes")))cfg.max_pending_handshakes = NUM2UINT(v);
+    if (!NIL_P(v = opt_fetch(opts, "max_connects_per_sec")))            cfg.max_connects_per_sec = NUM2DBL(v);
+    if (!NIL_P(v = opt_fetch(opts, "max_subscribes_per_sec")))          cfg.max_subscribes_per_sec = NUM2DBL(v);
+    if (!NIL_P(v = opt_fetch(opts, "max_pending_handshakes")))          cfg.max_pending_handshakes = NUM2UINT(v);
+    if (!NIL_P(v = opt_fetch(opts, "max_subscriptions_per_connection")))cfg.max_subscriptions_per_connection = NUM2UINT(v);
+    if (!NIL_P(v = opt_fetch(opts, "max_pending_events")))              cfg.max_pending_events = NUM2UINT(v);
 
     coax_reactor_t *r = coax_reactor_create(&cfg);
     if (!r) rb_raise(rb_eRuntimeError, "failed to create Coax native reactor");
@@ -301,6 +303,7 @@ static VALUE rb_reactor_stats(VALUE self) {
     rb_hash_aset(h, ID2SYM(rb_intern("total_broadcasts")), ULL2NUM(st.total_broadcasts));
     rb_hash_aset(h, ID2SYM(rb_intern("total_fanout_deliveries")), ULL2NUM(st.total_fanout_deliveries));
     rb_hash_aset(h, ID2SYM(rb_intern("slow_consumer_drops")), ULL2NUM(st.slow_consumer_drops));
+    rb_hash_aset(h, ID2SYM(rb_intern("dropped_events")), ULL2NUM(st.dropped_events));
     rb_hash_aset(h, ID2SYM(rb_intern("shed_count")), ULL2NUM(st.shed_count));
     rb_hash_aset(h, ID2SYM(rb_intern("rate_limited_count")), ULL2NUM(st.rate_limited_count));
     rb_hash_aset(h, ID2SYM(rb_intern("pending_handshakes")), UINT2NUM(st.pending_handshakes));

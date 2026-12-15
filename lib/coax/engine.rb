@@ -161,7 +161,8 @@ module Coax
         connection_class: connection_class,
         env: env_snapshot,
         protocol: protocol,
-        server: server
+        server: server,
+        max_pre_auth_messages: @config.max_pre_auth_messages
       )
       @conn_mutex.synchronize { @connections[conn_id] = record }
       @work_queue.push([:connect, record, server])
@@ -194,7 +195,8 @@ module Coax
         connection_class: connection_class,
         env: env_snapshot,
         protocol: protocol,
-        server: server
+        server: server,
+        max_pre_auth_messages: @config.max_pre_auth_messages
       )
       @conn_mutex.synchronize { @connections[conn_id] = record }
       @work_queue.push([:connect, record, server])

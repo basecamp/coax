@@ -338,7 +338,7 @@ bool coax_pubsub_subscribe(coax_pubsub_t *ps, coax_conn_t *c,
         g->cap = new_cap;
     }
 
-    if (!coax_conn_add_sub(c, s->id, ie->id)) {
+    if (!coax_conn_add_sub(c, s->id, ie->id, ps->max_subs_per_conn)) {
         ident_release(ps, ie->id);
         return false;
     }

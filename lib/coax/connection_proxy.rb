@@ -49,7 +49,7 @@ module Coax
     attr_reader :pinned_channels, :hibernated_identifiers
     attr_accessor :env_stripped, :beat_connection
 
-    def initialize(conn_id:, engine:, connection_class:, env:, protocol:, server: nil)
+    def initialize(conn_id:, engine:, connection_class:, env:, protocol:, server: nil, max_pre_auth_messages: MAX_PRE_AUTH_BUFFER)
       @conn_id = conn_id
       @engine = engine
       @connection_class = connection_class
@@ -64,6 +64,7 @@ module Coax
       @state_mutex = Mutex.new
       @connected = false
       @closed = false
+      @max_pre_auth_messages = max_pre_auth_messages.to_i > 0 ? max_pre_auth_messages.to_i : MAX_PRE_AUTH_BUFFER
       @pre_auth_buffer = []
     end
 
@@ -77,7 +78,7 @@ module Coax
       @state_mutex.synchronize do
         return :closed if @closed
         return :ready if @connected
-        if @pre_auth_buffer.size >= MAX_PRE_AUTH_BUFFER
+        if @pre_auth_buffer.size >= @max_pre_auth_messages
           return :overflow
         end
         @pre_auth_buffer << raw_json

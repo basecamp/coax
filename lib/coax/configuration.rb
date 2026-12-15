@@ -15,6 +15,9 @@ module Coax
       max_connects_per_sec
       max_subscribes_per_sec
       max_pending_handshakes
+      max_subscriptions_per_connection
+      max_pending_events
+      max_pre_auth_messages
       drain_timeout
       hibernation
       strip_env
@@ -48,6 +51,9 @@ module Coax
       @max_connects_per_sec = 0.0
       @max_subscribes_per_sec = 0.0
       @max_pending_handshakes = 10_000
+      @max_subscriptions_per_connection = 1_024
+      @max_pending_events = 65_536
+      @max_pre_auth_messages = 64
       @drain_timeout = 10
       @hibernation = true
       @strip_env = true
@@ -119,11 +125,24 @@ module Coax
           end
       end
 
-      # 4. Slow-consumer cap: tighten on small-memory containers (< 1 GiB RAM).
+      # 4. Slow-consumer, subscription, and event-queue caps: scale sensibly with RAM & CPUs.
       unless explicit?(:max_write_queue_bytes)
         if mem && mem < (1024 * 1024 * 1024)
           @max_write_queue_bytes = 256 * 1024
         end
+      end
+
+      unless explicit?(:max_subscriptions_per_connection)
+        @max_subscriptions_per_connection = (mem && mem < (1024 * 1024 * 1024)) ? 256 : 1_024
+      end
+
+      unless explicit?(:max_pending_events)
+        @max_pending_events =
+          if mem && mem < (1024 * 1024 * 1024)
+            16_384
+          else
+            [[cpus * 16_384, 32_768].max, 131_072].min
+          end
       end
 
       # 5. Rails Ractor mode (`config.ractorize = true` / `Rails.application.ractorize!`):
@@ -162,7 +181,9 @@ module Coax
         heartbeat_interval_ms: @heartbeat_interval_ms,
         max_connects_per_sec: @max_connects_per_sec.to_f,
         max_subscribes_per_sec: @max_subscribes_per_sec.to_f,
-        max_pending_handshakes: @max_pending_handshakes
+        max_pending_handshakes: @max_pending_handshakes,
+        max_subscriptions_per_connection: @max_subscriptions_per_connection,
+        max_pending_events: @max_pending_events
       }
     end
 

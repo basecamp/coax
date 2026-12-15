@@ -90,7 +90,7 @@ void coax_conn_clear_wq(coax_conn_t *c);
 int coax_conn_flush(coax_conn_t *c);
 
 /* Subscription tracking on connection */
-bool coax_conn_add_sub(coax_conn_t *c, uint32_t stream_id, uint32_t ident_id);
+bool coax_conn_add_sub(coax_conn_t *c, uint32_t stream_id, uint32_t ident_id, uint32_t max_subs);
 bool coax_conn_remove_sub(coax_conn_t *c, uint32_t stream_id, uint32_t ident_id);
 
 /* Iterate all active connections */

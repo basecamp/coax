@@ -70,6 +70,7 @@ struct coax_reactor {
     coax_event_t *evt_head;
     coax_event_t *evt_tail;
     uint32_t evt_count;
+    uint64_t dropped_events;
     bool evt_shutdown;
 
     /* Stats snapshot (protected by stats_mu) */
@@ -77,13 +78,14 @@ struct coax_reactor {
     coax_stats_t stats;
 };
 
-#define COAX_MAX_PENDING_EVENTS 65536U
+#define COAX_DEFAULT_MAX_PENDING_EVENTS 65536U
 
 static void reactor_push_event(coax_reactor_t *r, coax_event_type_t type,
                                uint64_t conn_id, uint16_t close_code,
                                const void *data, uint32_t len) {
     coax_mutex_lock(&r->evt_mu);
-    if (type == COAX_EVT_MESSAGE && r->evt_count >= COAX_MAX_PENDING_EVENTS) {
+    if (type == COAX_EVT_MESSAGE && r->evt_count >= r->cfg.max_pending_events) {
+        r->dropped_events++;
         coax_mutex_unlock(&r->evt_mu);
         return;
     }
@@ -574,6 +576,7 @@ coax_reactor_t *coax_reactor_create(const coax_reactor_config_t *cfg) {
     if (r->cfg.max_write_queue_bytes == 0) r->cfg.max_write_queue_bytes = COAX_DEFAULT_MAX_WRITE_QUEUE;
     if (r->cfg.max_frame_size == 0) r->cfg.max_frame_size = COAX_WS_DEFAULT_MAX_FRAME;
     if (r->cfg.heartbeat_interval_ms == 0) r->cfg.heartbeat_interval_ms = 3000;
+    if (r->cfg.max_pending_events == 0) r->cfg.max_pending_events = COAX_DEFAULT_MAX_PENDING_EVENTS;
 
     r->poller = coax_poller_create();
     if (!r->poller || coax_wakeup_init(&r->wakeup) != 0) {
@@ -584,6 +587,7 @@ coax_reactor_t *coax_reactor_create(const coax_reactor_config_t *cfg) {
 
     coax_conn_pool_init(&r->pool, r->cfg.max_write_queue_bytes, r->cfg.max_frame_size);
     coax_pubsub_init(&r->pubsub);
+    r->pubsub.max_subs_per_conn = r->cfg.max_subscriptions_per_connection;
     coax_stampede_init(&r->stampede, r->cfg.max_connects_per_sec,
                        r->cfg.max_subscribes_per_sec, r->cfg.max_pending_handshakes);
 
@@ -887,6 +891,10 @@ void coax_reactor_get_stats(coax_reactor_t *r, coax_stats_t *out) {
     coax_mutex_lock(&r->stats_mu);
     *out = r->stats;
     coax_mutex_unlock(&r->stats_mu);
+
+    coax_mutex_lock(&r->evt_mu);
+    out->dropped_events = r->dropped_events;
+    coax_mutex_unlock(&r->evt_mu);
 
     coax_mutex_lock(&r->stampede_mu);
     out->shed_count = r->stampede.shed_count;

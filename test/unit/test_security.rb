@@ -233,4 +233,35 @@ class TestSecurityHardening < Minitest::Test
   ensure
     eng&.stop
   end
+
+  def test_subscription_cap_returns_reject_subscription_and_stats_exposes_dropped_events
+    cfg = Coax::Configuration.new
+    cfg.heartbeat_interval_ms = 60_000
+    cfg.max_subscriptions_per_connection = 2
+    eng = Coax::Engine.new(cfg)
+    eng.start
+
+    s_srv, s_cli = UNIXSocket.pair
+    eng.attach_socket(s_srv, connection_class: SecSlowAuthConn, env: { "HTTP_X_USER_ID" => "cap_user" })
+    assert_equal({ "type" => "welcome" }, ws_read_json(s_cli, timeout: 3.0))
+
+    id1 = JSON.generate(channel: "SecMainChannel", n: 1)
+    id2 = JSON.generate(channel: "SecMainChannel", n: 2)
+    id3 = JSON.generate(channel: "SecMainChannel", n: 3)
+
+    s_cli.write(ws_client_frame(JSON.generate(command: "subscribe", identifier: id1)))
+    assert_equal({ "identifier" => id1, "type" => "confirm_subscription" }, ws_read_json(s_cli, timeout: 3.0))
+
+    s_cli.write(ws_client_frame(JSON.generate(command: "subscribe", identifier: id2)))
+    assert_equal({ "identifier" => id2, "type" => "confirm_subscription" }, ws_read_json(s_cli, timeout: 3.0))
+
+    # 3rd subscription exceeds max_subscriptions_per_connection=2 -> cleanly rejected!
+    s_cli.write(ws_client_frame(JSON.generate(command: "subscribe", identifier: id3)))
+    assert_equal({ "identifier" => id3, "type" => "reject_subscription" }, ws_read_json(s_cli, timeout: 3.0))
+
+    assert_equal 0, eng.stats[:dropped_events]
+    s_cli.close
+  ensure
+    eng&.stop
+  end
 end

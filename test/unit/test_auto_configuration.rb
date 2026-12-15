@@ -58,8 +58,10 @@ class TestAutoConfiguration < Minitest::Test
     # Stampede rate limits scaled to 5-conn DB pool
     assert_equal 200.0, cfg.max_connects_per_sec
     assert_equal 600.0, cfg.max_subscribes_per_sec
-    # Tightened slow-consumer cap on < 1 GiB RAM
+    # Tightened slow-consumer, subscription, and event-queue caps on < 1 GiB RAM
     assert_equal 256 * 1024, cfg.max_write_queue_bytes
+    assert_equal 256, cfg.max_subscriptions_per_connection
+    assert_equal 16_384, cfg.max_pending_events
   end
 
   def test_explicit_user_overrides_win_over_auto_configure

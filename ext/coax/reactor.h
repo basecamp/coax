@@ -51,6 +51,8 @@ typedef struct {
     double max_connects_per_sec;
     double max_subscribes_per_sec;
     uint32_t max_pending_handshakes;
+    uint32_t max_subscriptions_per_connection;
+    uint32_t max_pending_events;
 } coax_reactor_config_t;
 
 typedef struct {
@@ -61,6 +63,7 @@ typedef struct {
     uint64_t total_broadcasts;
     uint64_t total_fanout_deliveries;
     uint64_t slow_consumer_drops;
+    uint64_t dropped_events;
     uint64_t shed_count;
     uint64_t rate_limited_count;
     uint32_t pending_handshakes;
