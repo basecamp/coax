@@ -7,6 +7,7 @@ require "socket"
 require "json"
 require "net/http"
 require "fileutils"
+require "open3"
 require "tmpdir"
 require "base64"
 
@@ -20,7 +21,13 @@ options = {
   channels: 6,
   subscriptions: 1,
   broadcasts: 20,
-  mode: "all"
+  cpu_waves: 10,
+  cpu_batch: 40,
+  cpu_rounds: 250,
+  mode: "all",
+  campfire_dir: ENV.fetch("CAMPFIRE_DIR", File.expand_path("../once-campfire", COAX_ROOT)),
+  verification_dir: ENV.fetch("VERIFICATION_DIR", File.expand_path("../once-campfire-verification", COAX_ROOT)),
+  skip_campfire: false
 }
 
 OptionParser.new do |opts|
@@ -32,6 +39,9 @@ OptionParser.new do |opts|
   opts.on("--subscriptions N", Integer, "Streams subscribed per channel (default: #{options[:subscriptions]})") { |v| options[:subscriptions] = v }
   opts.on("--broadcasts N", Integer, "Broadcasts to measure (default: #{options[:broadcasts]})") { |v| options[:broadcasts] = v }
   opts.on("--mode MODE", String, "Mode: all, stock, coax, ractor (default: all)") { |v| options[:mode] = v }
+  opts.on("--campfire-dir PATH", String, "Path to once-campfire checkout") { |v| options[:campfire_dir] = v }
+  opts.on("--verification-dir PATH", String, "Path to once-campfire-verification checkout") { |v| options[:verification_dir] = v }
+  opts.on("--skip-campfire", "Skip the Campfire benchmark") { options[:skip_campfire] = true }
 end.parse!
 
 def parse_bytes(str)
@@ -61,6 +71,12 @@ def percentile(sorted, pct)
   return 0.0 if sorted.empty?
   idx = ((pct / 100.0) * (sorted.length - 1)).round
   sorted[idx]
+end
+
+def fmt_rate(n, unit)
+  rounded = n.round
+  with_commas = rounded.to_s.reverse.gsub(/(\d{3})(?=\d)/, '\\1,').reverse
+  "#{with_commas} #{unit}"
 end
 
 def ws_client_frame(payload)
@@ -130,18 +146,26 @@ def taskset_prefix(cores)
   return [] unless system("command -v taskset >/dev/null 2>&1")
   avail = Etc.nprocessors
   count = [cores, avail].min
-  start_cpu = avail >= count + 4 ? 4 : 0
+  start_cpu = avail >= count + 8 ? 8 : (avail >= count + 4 ? 4 : 0)
   range = count == 1 ? start_cpu.to_s : "#{start_cpu}-#{start_cpu + count - 1}"
   ["taskset", "-c", range]
 end
 
-def run_mode(mode:, options:, mem_bytes:)
+def client_taskset_prefix
+  return [] unless RbConfig::CONFIG["host_os"] =~ /linux/
+  return [] unless system("command -v taskset >/dev/null 2>&1")
+  avail = Etc.nprocessors
+  avail >= 16 ? ["taskset", "-c", "12-15"] : []
+end
+
+def boot_synthetic_server(mode:, options:, mem_bytes:)
   port = free_port
   tmpdir = Dir.mktmpdir("coax-bench-")
   server_script = File.join(tmpdir, "server.rb")
 
   File.write(server_script, <<~RUBY)
     $LOAD_PATH.unshift(#{COAX_LIB.inspect})
+    require "digest"
     require "action_controller/railtie"
     require "action_cable/engine"
     require "puma"
@@ -155,7 +179,7 @@ def run_mode(mode:, options:, mem_bytes:)
       config.log_level = :error
       config.action_cable.disable_request_forgery_protection = true
       config.action_cable.cable = { "adapter" => "async" }
-      config.action_cable.worker_pool_size = 4
+      config.action_cable.worker_pool_size = #{[options[:cpu], 4].max}
       routes.append do
         mount ActionCable.server => "/cable"
         get "/up" => proc { [200, {}, ["ok"]] }
@@ -180,7 +204,21 @@ def run_mode(mode:, options:, mem_bytes:)
     end
 
     SUBS_PER_CH = #{options[:subscriptions]}
-    #{options[:channels]}.times do |ch_idx|
+    CPU_ROUNDS  = #{options[:cpu_rounds]}
+
+    class BenchChannel0 < ApplicationCable::Channel
+      def subscribed
+        SUBS_PER_CH.times { |s_idx| stream_from "bench_ch_0_sub_\#{s_idx}" }
+      end
+
+      def compute(data)
+        s = data["blob"].to_s
+        CPU_ROUNDS.times { s = Digest::SHA256.hexdigest(s) }
+        transmit({ seq: data["seq"], digest: s[0, 12] })
+      end
+    end
+
+    (1...#{options[:channels]}).each do |ch_idx|
       klass = Class.new(ApplicationCable::Channel) do
         define_method(:subscribed) do
           SUBS_PER_CH.times { |s_idx| stream_from "bench_ch_\#{ch_idx}_sub_\#{s_idx}" }
@@ -204,7 +242,8 @@ def run_mode(mode:, options:, mem_bytes:)
       Coax.configuration.max_connects_per_sec = 0.0
       Coax.configuration.max_subscribes_per_sec = 0.0
       if mode == "ractor"
-        #{options[:channels]}.times { |ch_idx| Object.const_get("BenchChannel\#{ch_idx}").ractor_safe! }
+        BenchChannel0.ractor_safe!
+        (1...#{options[:channels]}).each { |ch_idx| Object.const_get("BenchChannel\#{ch_idx}").ractor_safe! }
       end
     end
 
@@ -229,6 +268,10 @@ def run_mode(mode:, options:, mem_bytes:)
     end
   end
 
+  [pid, port, tmpdir]
+end
+
+def connect_clients(port, options)
   sub_frames = options[:channels].times.map do |ch_idx|
     ident = JSON.generate(channel: "BenchChannel#{ch_idx}")
     ws_client_frame(JSON.generate(command: "subscribe", identifier: ident))
@@ -245,7 +288,6 @@ def run_mode(mode:, options:, mem_bytes:)
     bufs[s] = rem
   end
 
-  # Wait until every client has confirmed all channels
   sub_deadline = Process.clock_gettime(Process::CLOCK_MONOTONIC) + 30.0
   remaining = socks.dup
   until remaining.empty?
@@ -268,6 +310,13 @@ def run_mode(mode:, options:, mem_bytes:)
     end
   end
 
+  [socks, bufs]
+end
+
+def run_synthetic_fanout(mode:, options:, mem_bytes:)
+  pid, port, tmpdir = boot_synthetic_server(mode: mode, options: options, mem_bytes: mem_bytes)
+  socks, bufs = connect_clients(port, options)
+
   sleep 0.2
   steady_rss, _ = read_proc_mem_mb(pid)
 
@@ -277,6 +326,7 @@ def run_mode(mode:, options:, mem_bytes:)
   http = Net::HTTP.new("127.0.0.1", port)
   http.start
 
+  total_fanout_s = 0.0
   options[:broadcasts].times do |seq|
     marker = "\"seq\":#{seq}"
     pending = {}
@@ -307,7 +357,9 @@ def run_mode(mode:, options:, mem_bytes:)
         end
       end
     end
-    fanout_ms << ((Process.clock_gettime(Process::CLOCK_MONOTONIC) - t0) * 1000.0)
+    elapsed_s = Process.clock_gettime(Process::CLOCK_MONOTONIC) - t0
+    total_fanout_s += elapsed_s
+    fanout_ms << (elapsed_s * 1000.0)
   end
 
   http.finish rescue nil
@@ -315,10 +367,13 @@ def run_mode(mode:, options:, mem_bytes:)
 
   fanout_ms.sort!
   delivery_ms.sort!
+  frames_per_sec = (options[:clients] * options[:broadcasts]) / [total_fanout_s, 0.0001].max
 
   {
     rss_mb: steady_rss,
     peak_mb: peak_rss,
+    throughput_num: frames_per_sec,
+    throughput: fmt_rate(frames_per_sec, "frames/s"),
     f_p50: percentile(fanout_ms, 50),
     f_p90: percentile(fanout_ms, 90),
     f_p99: percentile(fanout_ms, 99),
@@ -335,6 +390,235 @@ ensure
   FileUtils.rm_rf(tmpdir) if tmpdir
 end
 
+def run_synthetic_cpu_heavy(mode:, options:, mem_bytes:)
+  pid, port, tmpdir = boot_synthetic_server(mode: mode, options: options, mem_bytes: mem_bytes)
+  socks, bufs = connect_clients(port, options)
+
+  sleep 0.2
+  steady_rss, _ = read_proc_mem_mb(pid)
+
+  ident = JSON.generate(channel: "BenchChannel0")
+  batch_size = [options[:cpu_batch], socks.size].min
+  wave_ms = []
+  action_ms = []
+  total_actions = 0
+  total_s = 0.0
+
+  options[:cpu_waves].times do |w|
+    batch_socks = socks.first(batch_size)
+    pending = {}
+    t0 = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+
+    batch_socks.each_with_index do |s, idx|
+      seq = w * batch_size + idx
+      pending[s] = "\"seq\":#{seq}"
+      frame = ws_client_frame(JSON.generate(
+        command: "message",
+        identifier: ident,
+        data: JSON.generate(action: "compute", seq: seq, blob: "payload-#{seq}")
+      ))
+      s.write(frame)
+    end
+
+    w_deadline = t0 + 30.0
+    until pending.empty?
+      raise "CPU wave #{w} timed out (#{pending.size} left)" if Process.clock_gettime(Process::CLOCK_MONOTONIC) > w_deadline
+      ready = IO.select(pending.keys, nil, nil, 0.1)
+      next unless ready
+      now = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+      dt = (now - t0) * 1000.0
+      ready[0].each do |s|
+        begin
+          bufs[s] << s.read_nonblock(16_384)
+        rescue IO::WaitReadable
+          next
+        end
+        marker = pending[s]
+        extract_frames(bufs[s]).each do |op, payload|
+          next unless op == 0x1
+          if marker && payload.include?(marker)
+            pending.delete(s)
+            action_ms << dt
+            total_actions += 1
+          end
+        end
+      end
+    end
+
+    elapsed_s = Process.clock_gettime(Process::CLOCK_MONOTONIC) - t0
+    total_s += elapsed_s
+    wave_ms << (elapsed_s * 1000.0)
+  end
+
+  _, peak_rss = read_proc_mem_mb(pid)
+  wave_ms.sort!
+  action_ms.sort!
+
+  {
+    rss_mb: steady_rss,
+    peak_mb: peak_rss,
+    throughput_num: total_actions / [total_s, 0.0001].max,
+    throughput: fmt_rate(total_actions / [total_s, 0.0001].max, "req/s"),
+    f_p50: percentile(wave_ms, 50),
+    f_p90: percentile(wave_ms, 90),
+    f_p99: percentile(wave_ms, 99),
+    d_p50: percentile(action_ms, 50),
+    d_p90: percentile(action_ms, 90),
+    d_p99: percentile(action_ms, 99)
+  }
+ensure
+  socks&.each { |s| s.close rescue nil }
+  if pid
+    Process.kill("KILL", pid) rescue nil
+    Process.waitpid(pid) rescue nil
+  end
+  FileUtils.rm_rf(tmpdir) if tmpdir
+end
+
+def run_loadgen(loadgen_bin, *args)
+  cmd = client_taskset_prefix + [loadgen_bin, *args]
+  out, err, status = Open3.capture3(*cmd)
+  raise "loadgen #{args.first} failed (#{status.exitstatus}): #{err}" unless status.success?
+  JSON.parse(out)
+end
+
+def run_campfire(mode:, options:, mem_bytes:, redis_url:, ref_env:, labels:, loadgen_bin:, seed_dir:)
+  port = free_port
+  tmpdir = Dir.mktmpdir("coax-cf-bench-")
+  db_copy = File.join(tmpdir, "production.sqlite3")
+  FileUtils.cp(File.join(seed_dir, "db/production.sqlite3"), db_copy)
+
+  stream_file = File.join(tmpdir, "room_stream.txt")
+  room_id = labels.fetch("rooms.watercooler").to_s
+
+  ru_path = File.join(tmpdir, "config.ru")
+  File.write(ru_path, <<~RUBY)
+    require_relative #{File.join(options[:campfire_dir], "config/environment").inspect}
+    ActiveJob::Base.queue_adapter = :async
+    room = Room.find(#{room_id.to_i})
+    File.write(#{stream_file.inspect}, "RoomMessagesChannel|" + RoomMessagesChannel.signed_stream_name([room, :messages]))
+    mode = #{mode.inspect}
+    if mode != "stock"
+      $LOAD_PATH.unshift(#{COAX_LIB.inspect})
+      require "coax"
+      Coax.install!
+      Coax.configuration.auto_configure!(
+        cable_config: ActionCable.server.config,
+        cpu_count: #{options[:cpu]},
+        memory_bytes: #{mem_bytes},
+        ractorize: (mode == "ractor")
+      )
+      Coax.configuration.max_connects_per_sec = 0.0
+      Coax.configuration.max_subscribes_per_sec = 0.0
+    end
+    run Rails.application
+  RUBY
+
+  env = ref_env.merge(
+    "REDIS_URL" => redis_url,
+    "DATABASE_URL" => "sqlite3:#{db_copy}",
+    "RAILS_LOG_LEVEL" => "error",
+    "WEB_CONCURRENCY" => "0",
+    "RAILS_MAX_THREADS" => "5",
+    "MALLOC_ARENA_MAX" => "2"
+  )
+
+  log_path = File.join(tmpdir, "puma.log")
+  cmd = taskset_prefix(options[:cpu]) + [
+    "bundle", "exec", "puma",
+    "-b", "tcp://127.0.0.1:#{port}",
+    "-t", "4:5",
+    "-e", "production",
+    ru_path
+  ]
+  pid = spawn(env, *cmd, chdir: options[:campfire_dir], out: log_path, err: log_path)
+
+  base = "http://127.0.0.1:#{port}"
+  deadline = Process.clock_gettime(Process::CLOCK_MONOTONIC) + 25.0
+  loop do
+    begin
+      res = Net::HTTP.get_response(URI("#{base}/up"))
+      break if res.code == "200"
+    rescue StandardError
+      raise "Campfire Puma failed to boot:\n#{File.read(log_path)}" if Process.clock_gettime(Process::CLOCK_MONOTONIC) > deadline
+      sleep 0.1
+    end
+  end
+
+  email = labels.fetch("emails.david")
+  password = ref_env.fetch("VERIFICATION_PASSWORD")
+  login = run_loadgen(loadgen_bin, "login", "--base", base, "--email", email, "--password", password)
+  cookie = login.fetch("cookie")
+  scrape = run_loadgen(loadgen_bin, "scrape", "--base", base, "--room", room_id, "--cookie", cookie)
+  room_stream = File.read(stream_file).strip
+  streams = (scrape.fetch("streams") + [room_stream]).uniq.join(",")
+
+  cable_res = run_loadgen(
+    loadgen_bin, "cable",
+    "--base", base,
+    "--room", room_id,
+    "--cookie", cookie,
+    "--streams", streams,
+    "--clients", options[:clients].to_s,
+    "--latency-msgs", options[:broadcasts].to_s,
+    "--interval-ms", "150",
+    "--tput-secs", "4",
+    "--posters", "4"
+  )
+
+  steady_rss, peak_rss = read_proc_mem_mb(pid)
+  lat = cable_res.fetch("latency")
+  ac = lat["all_clients"] || {}
+  pd = lat["per_client"] || {}
+  frames_s = cable_res.dig("throughput", "frames_per_sec").to_f
+
+  {
+    rss_mb: steady_rss,
+    peak_mb: peak_rss,
+    throughput_num: frames_s,
+    throughput: fmt_rate(frames_s, "frames/s"),
+    f_p50: ac["p50_ms"].to_f,
+    f_p90: ac["p90_ms"].to_f,
+    f_p99: ac["p99_ms"].to_f,
+    d_p50: pd["p50_ms"].to_f,
+    d_p90: pd["p90_ms"].to_f,
+    d_p99: pd["p99_ms"].to_f
+  }
+ensure
+  if pid
+    Process.kill("KILL", pid) rescue nil
+    Process.waitpid(pid) rescue nil
+  end
+  FileUtils.rm_rf(tmpdir) if tmpdir
+end
+
+def print_header
+  puts "|                   | Memory (RSS) | Peak Memory (RSS) | Throughput | Fan-Out latency p50 | p90 | p99 | Delivery latency p50 | p90 | p99 |"
+  puts "|:------------------|-------------:|------------------:|-----------:|--------------------:|----:|----:|---------------------:|----:|----:|"
+end
+
+def ratio_tag(val, base_val, higher_is_better: false)
+  return "" unless base_val && base_val > 0 && val && val > 0
+  x = higher_is_better ? (val.to_f / base_val) : (base_val.to_f / val)
+  format(" (%.1f×)", x)
+end
+
+def print_row(label, r, base = nil)
+  puts format(
+    "| %-17s | %.1f MB%s | %.1f MB%s | %s%s | %.1f ms%s | %.1f ms%s | %.1f ms%s | %.1f ms%s | %.1f ms%s | %.1f ms%s |",
+    label,
+    r[:rss_mb],  base ? ratio_tag(r[:rss_mb],  base[:rss_mb])  : "",
+    r[:peak_mb], base ? ratio_tag(r[:peak_mb], base[:peak_mb]) : "",
+    r[:throughput], base ? ratio_tag(r[:throughput_num], base[:throughput_num], higher_is_better: true) : "",
+    r[:f_p50], base ? ratio_tag(r[:f_p50], base[:f_p50]) : "",
+    r[:f_p90], base ? ratio_tag(r[:f_p90], base[:f_p90]) : "",
+    r[:f_p99], base ? ratio_tag(r[:f_p99], base[:f_p99]) : "",
+    r[:d_p50], base ? ratio_tag(r[:d_p50], base[:d_p50]) : "",
+    r[:d_p90], base ? ratio_tag(r[:d_p90], base[:d_p90]) : "",
+    r[:d_p99], base ? ratio_tag(r[:d_p99], base[:d_p99]) : ""
+  )
+end
+
 mem_bytes = parse_bytes(options[:mem])
 modes = case options[:mode]
         when "all"    then [["Stock ActionCable", "stock"], ["Coax", "coax"], ["Coax (Ractor)", "ractor"]]
@@ -345,10 +629,59 @@ modes = case options[:mode]
         end
 
 $stdout.sync = true
-puts "|                   | Memory (RSS) | Peak Memory (RSS) | Fan-Out latency p50 | p90 | p99 | Delivery latency p50 | p90 | p99 |"
-puts "|:------------------|-------------:|------------------:|--------------------:|----:|----:|---------------------:|----:|----:|"
+
+puts "In a synthetic test"
+puts ""
+print_header
+base = nil
 modes.each do |label, mode|
-  r = run_mode(mode: mode, options: options, mem_bytes: mem_bytes)
-  puts format("| %-17s | %.1f MB | %.1f MB | %.1f ms | %.1f ms | %.1f ms | %.1f ms | %.1f ms | %.1f ms |",
-              label, r[:rss_mb], r[:peak_mb], r[:f_p50], r[:f_p90], r[:f_p99], r[:d_p50], r[:d_p90], r[:d_p99])
+  r = run_synthetic_fanout(mode: mode, options: options, mem_bytes: mem_bytes)
+  print_row(label, r, base)
+  base ||= r
+end
+
+puts ""
+puts "In a CPU-heavy synthetic test"
+puts ""
+print_header
+base = nil
+modes.each do |label, mode|
+  r = run_synthetic_cpu_heavy(mode: mode, options: options, mem_bytes: mem_bytes)
+  print_row(label, r, base)
+  base ||= r
+end
+
+loadgen_bin = File.join(options[:verification_dir], "loadgen/target/release/loadgen")
+seed_dir = File.join(options[:verification_dir], "fixtures/default")
+
+if !options[:skip_campfire] && Dir.exist?(options[:campfire_dir]) && File.executable?(loadgen_bin) && Dir.exist?(seed_dir)
+  ref_env = File.readlines(File.join(seed_dir, "reference.env"), chomp: true)
+                .reject { |l| l.empty? || l.start_with?("#") }
+                .to_h { |l| l.split("=", 2) }
+  labels = JSON.parse(File.read(File.join(seed_dir, "labels.json")))
+  commit = `git -C #{options[:campfire_dir]} rev-parse --short HEAD 2>/dev/null`.strip
+
+  redis_port = free_port
+  redis_pid = spawn("redis-server", "--port", redis_port.to_s, "--save", "", "--appendonly", "no", "--loglevel", "warning",
+                    out: IO::NULL, err: IO::NULL)
+  sleep 0.2
+  redis_url = "redis://127.0.0.1:#{redis_port}/0"
+
+  begin
+    puts ""
+    puts "In Campfire (commit #{commit})"
+    puts ""
+    print_header
+    base = nil
+    modes.each do |label, mode|
+      r = run_campfire(mode: mode, options: options, mem_bytes: mem_bytes,
+                       redis_url: redis_url, ref_env: ref_env, labels: labels,
+                       loadgen_bin: loadgen_bin, seed_dir: seed_dir)
+      print_row(label, r, base)
+      base ||= r
+    end
+  ensure
+    Process.kill("TERM", redis_pid) rescue nil
+    Process.waitpid(redis_pid) rescue nil
+  end
 end
