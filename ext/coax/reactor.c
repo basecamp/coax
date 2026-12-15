@@ -145,11 +145,6 @@ static void shard_update_poll_mask(coax_shard_t *s, coax_conn_t *c) {
 static void shard_teardown_conn(coax_shard_t *s, coax_conn_t *c, uint16_t code) {
     if (!c || c->state == COAX_CONN_STATE_FREE) return;
     uint64_t cid = coax_conn_id_with_shard(s->idx, c);
-#ifdef _WIN32
-    fprintf(stderr, "[coax-win-diag] teardown cid=%llu fd=%llu code=%u wsa=%d\n",
-            (unsigned long long)cid, (unsigned long long)c->fd, (unsigned)code, WSAGetLastError());
-    fflush(stderr);
-#endif
 
     coax_poller_del(s->poller, c->fd);
     coax_pubsub_unsubscribe_conn(&s->pubsub, c, on_stream_empty_cb, s);
@@ -409,11 +404,6 @@ static void shard_process_commands(coax_shard_t *s) {
                 if (cmd->buf) {
                     int res = coax_conn_send_fast(&s->pool, c, cmd->buf);
                     if (res < 0) {
-#ifdef _WIN32
-                        fprintf(stderr, "[coax-win-diag] CMD_ADD_CONN send_fast res=%d wsa=%d fd=%llu\n",
-                                res, WSAGetLastError(), (unsigned long long)c->fd);
-                        fflush(stderr);
-#endif
                         coax_conn_free(&s->pool, c);
                         cid = 0;
                     } else if (res == 1) {

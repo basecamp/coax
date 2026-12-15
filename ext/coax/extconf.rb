@@ -21,6 +21,9 @@ when /darwin|freebsd|openbsd|netbsd|dragonfly/
   backend_src = "reactor_kqueue.c"
 when /mswin|mingw|cygwin/
   $defs << "-DCOAX_BACKEND_POLL=1"
+  # Link ws2_32 before LIBRUBYARG so Winsock symbols (send/recv/socket/setsockopt)
+  # resolve to ws2_32.dll instead of libruby's CRT-fd socket wrappers.
+  $LOCAL_LIBS << " -lws2_32"
   have_library("ws2_32")
   have_library("bcrypt")
   backend_src = "reactor_poll.c"

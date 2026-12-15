@@ -6,7 +6,6 @@
 
 #ifdef _WIN32
   #include <bcrypt.h>
-  #include <stdio.h>
 #endif
 
 #ifdef __linux__
@@ -60,37 +59,12 @@ void coax_sock_close(coax_sock_t fd) {
 coax_sock_t coax_sock_dup(coax_sock_t orig) {
     if (orig == COAX_INVALID_SOCK) return COAX_INVALID_SOCK;
 #ifdef _WIN32
-    int stype = 0, slen = sizeof(stype);
-    int orig_ok = getsockopt(orig, SOL_SOCKET, SO_TYPE, (char *)&stype, &slen);
-    int orig_err = orig_ok == 0 ? 0 : WSAGetLastError();
-
     WSAPROTOCOL_INFOW pinfo;
     memset(&pinfo, 0, sizeof(pinfo));
     if (WSADuplicateSocketW(orig, GetCurrentProcessId(), &pinfo) == 0) {
         coax_sock_t fd = WSASocketW(FROM_PROTOCOL_INFO, FROM_PROTOCOL_INFO, FROM_PROTOCOL_INFO,
                                     &pinfo, 0, WSA_FLAG_OVERLAPPED);
-        if (fd != COAX_INVALID_SOCK) {
-            slen = sizeof(stype);
-            int fd_ok = getsockopt(fd, SOL_SOCKET, SO_TYPE, (char *)&stype, &slen);
-            if (fd_ok == 0) return fd;
-            int fd_err = WSAGetLastError();
-            fprintf(stderr, "[coax-win-diag] coax_sock_dup orig=%llu(ok=%d err=%d) wsa_fd=%llu(ok=%d err=%d)\n",
-                    (unsigned long long)orig, orig_ok, orig_err, (unsigned long long)fd, fd_ok, fd_err);
-            fflush(stderr);
-            closesocket(fd);
-        }
-    }
-    HANDLE dup_h = INVALID_HANDLE_VALUE;
-    if (DuplicateHandle(GetCurrentProcess(), (HANDLE)orig, GetCurrentProcess(),
-                        &dup_h, 0, FALSE, DUPLICATE_SAME_ACCESS)) {
-        coax_sock_t dfd = (coax_sock_t)dup_h;
-        slen = sizeof(stype);
-        int dok = getsockopt(dfd, SOL_SOCKET, SO_TYPE, (char *)&stype, &slen);
-        fprintf(stderr, "[coax-win-diag] DuplicateHandle dfd=%llu ok=%d err=%d\n",
-                (unsigned long long)dfd, dok, dok == 0 ? 0 : WSAGetLastError());
-        fflush(stderr);
-        if (dok == 0) return dfd;
-        CloseHandle(dup_h);
+        if (fd != COAX_INVALID_SOCK) return fd;
     }
     return COAX_INVALID_SOCK;
 #else
@@ -100,8 +74,15 @@ coax_sock_t coax_sock_dup(coax_sock_t orig) {
 
 coax_ssize_t coax_sock_read(coax_sock_t fd, void *buf, size_t len) {
 #ifdef _WIN32
-    int n = recv(fd, (char *)buf, (int)(len > 0x7FFFFFFF ? 0x7FFFFFFF : len), 0);
-    return (coax_ssize_t)n;
+    WSABUF wbuf;
+    wbuf.buf = (CHAR *)buf;
+    wbuf.len = (ULONG)(len > 0x7FFFFFFF ? 0x7FFFFFFF : len);
+    DWORD recvd = 0;
+    DWORD flags = 0;
+    if (WSARecv(fd, &wbuf, 1, &recvd, &flags, NULL, NULL) == SOCKET_ERROR) {
+        return -1;
+    }
+    return (coax_ssize_t)recvd;
 #else
     ssize_t n;
     do {
@@ -113,8 +94,14 @@ coax_ssize_t coax_sock_read(coax_sock_t fd, void *buf, size_t len) {
 
 coax_ssize_t coax_sock_write(coax_sock_t fd, const void *buf, size_t len) {
 #ifdef _WIN32
-    int n = send(fd, (const char *)buf, (int)(len > 0x7FFFFFFF ? 0x7FFFFFFF : len), 0);
-    return (coax_ssize_t)n;
+    WSABUF wbuf;
+    wbuf.buf = (CHAR *)buf;
+    wbuf.len = (ULONG)(len > 0x7FFFFFFF ? 0x7FFFFFFF : len);
+    DWORD sent = 0;
+    if (WSASend(fd, &wbuf, 1, &sent, 0, NULL, NULL) == SOCKET_ERROR) {
+        return -1;
+    }
+    return (coax_ssize_t)sent;
 #else
     ssize_t n;
     int flags = 0;

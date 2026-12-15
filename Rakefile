@@ -112,13 +112,9 @@ task :test_fuzz do
   sh(coax_windows? ? bin : "./#{bin}")
 end
 
-desc "Run Ruby unit tests"
-task :test_unit do
-  if coax_windows?
-    sh RbConfig.ruby, "-Ilib:test", "test/unit/test_protocol_and_pubsub.rb", "-v"
-  end
-  files = FileList["test/unit/test_*.rb"]
-  sh RbConfig.ruby, "-Ilib:test", "-e", "ARGV.each { |f| require File.expand_path(f) }", *files
+Rake::TestTask.new(:test_unit) do |t|
+  t.libs << "lib" << "test"
+  t.test_files = FileList["test/unit/test_*.rb"]
 end
 
 Rake::TestTask.new(:test_ruby) do |t|
