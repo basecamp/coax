@@ -270,7 +270,15 @@ module Coax
     def detect_db_pool_size
       if defined?(ActiveRecord::Base) && ActiveRecord::Base.respond_to?(:connection_db_config)
         cfg = ActiveRecord::Base.connection_db_config
-        return cfg.pool.to_i if cfg && cfg.respond_to?(:pool) && cfg.pool.to_i > 0
+        if cfg
+          size =
+            if cfg.respond_to?(:max_connections)
+              cfg.max_connections.to_i
+            elsif cfg.respond_to?(:pool)
+              cfg.pool.to_i
+            end
+          return size if size && size > 0
+        end
       end
       env_threads = ENV["RAILS_MAX_THREADS"]
       return env_threads.to_i if env_threads && env_threads.to_i > 0
