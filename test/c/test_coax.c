@@ -190,8 +190,45 @@ static void test_pubsub_zero_copy_fanout(void) {
     printf("  [PASS] test_pubsub_zero_copy_fanout (sizeof(coax_conn_t) = %zu bytes)\n", sizeof(coax_conn_t));
 }
 
+#ifdef _WIN32
+static int coax_test_socketpair(coax_sock_t sv[2]) {
+    coax_platform_init();
+    SOCKET l = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    if (l == INVALID_SOCKET) return -1;
+    struct sockaddr_in addr;
+    memset(&addr, 0, sizeof(addr));
+    addr.sin_family = AF_INET;
+    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    addr.sin_port = 0;
+    if (bind(l, (struct sockaddr *)&addr, sizeof(addr)) != 0 || listen(l, 1) != 0) {
+        closesocket(l);
+        return -1;
+    }
+    int alen = sizeof(addr);
+    getsockname(l, (struct sockaddr *)&addr, &alen);
+    SOCKET c = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    if (c == INVALID_SOCKET || connect(c, (struct sockaddr *)&addr, sizeof(addr)) != 0) {
+        if (c != INVALID_SOCKET) closesocket(c);
+        closesocket(l);
+        return -1;
+    }
+    SOCKET a = accept(l, NULL, NULL);
+    closesocket(l);
+    if (a == INVALID_SOCKET) {
+        closesocket(c);
+        return -1;
+    }
+    sv[0] = a;
+    sv[1] = c;
+    return 0;
+}
+#else
+static int coax_test_socketpair(coax_sock_t sv[2]) {
+    return socketpair(AF_UNIX, SOCK_STREAM, 0, sv);
+}
+#endif
+
 static void test_reactor_end_to_end(void) {
-#ifndef _WIN32
     coax_reactor_config_t cfg = {
         .max_write_queue_bytes = 65536,
         .max_frame_size = 65536,
@@ -204,8 +241,8 @@ static void test_reactor_end_to_end(void) {
     assert(r != NULL);
     assert(coax_reactor_start(r) == 0);
 
-    int sv[2];
-    assert(socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0);
+    coax_sock_t sv[2];
+    assert(coax_test_socketpair(sv) == 0);
 
     coax_buf_t *welcome = coax_ws_frame_buf(COAX_WS_OP_TEXT, "{\"type\":\"welcome\"}", 18);
     uint64_t cid = coax_reactor_add_conn(r, sv[0], welcome);
@@ -214,7 +251,7 @@ static void test_reactor_end_to_end(void) {
 
     /* Client receives welcome frame */
     uint8_t rbuf[256];
-    ssize_t nr = recv(sv[1], rbuf, sizeof(rbuf), 0);
+    coax_ssize_t nr = coax_sock_read(sv[1], rbuf, sizeof(rbuf));
     assert(nr == 20);
     assert(rbuf[0] == 0x81 && rbuf[1] == 18);
     assert(memcmp(rbuf + 2, "{\"type\":\"welcome\"}", 18) == 0);
@@ -225,7 +262,7 @@ static void test_reactor_end_to_end(void) {
     uint8_t frame[128];
     size_t flen = make_client_frame(frame, 1, COAX_WS_OP_TEXT,
                                     (const uint8_t *)cmsg, strlen(cmsg), mask);
-    assert(send(sv[1], frame, flen, 0) == (ssize_t)flen);
+    assert(coax_sock_write(sv[1], frame, flen) == (coax_ssize_t)flen);
 
     coax_event_t evt;
     assert(coax_reactor_pop_event(r, &evt, 1000));
@@ -242,12 +279,12 @@ static void test_reactor_end_to_end(void) {
     coax_event_free_data(&evt);
 
     assert(coax_reactor_broadcast(r, "news", 4, "{\"hi\":1}", 8));
-    nr = recv(sv[1], rbuf, sizeof(rbuf), 0);
+    nr = coax_sock_read(sv[1], rbuf, sizeof(rbuf));
     assert(nr > 2);
     assert(rbuf[0] == 0x81);
 
     /* Client closes -> reactor emits STREAM_DEACTIVATED + CLOSE */
-    close(sv[1]);
+    coax_sock_close(sv[1]);
     bool got_close = false;
     for (int i = 0; i < 4 && !got_close; i++) {
         if (coax_reactor_pop_event(r, &evt, 1000)) {
@@ -260,7 +297,6 @@ static void test_reactor_end_to_end(void) {
     coax_reactor_stop(r);
     coax_reactor_destroy(r);
     printf("  [PASS] test_reactor_end_to_end\n");
-#endif
 }
 
 static void test_pubsub_max_subs_failure_cleanup(void) {
