@@ -616,7 +616,9 @@ static void *shard_thread_main(void *arg) {
                 }
 
                 if ((evs[i].events & COAX_EV_READ) && c->state == COAX_CONN_STATE_OPEN) {
-                    for (;;) {
+                    /* Bounded per-wakeup read budget (4 x 64 KiB = 256 KiB) so one noisy
+                     * client cannot monopolize its shard thread (epoll/kqueue/poll are LT). */
+                    for (int read_iter = 0; read_iter < 4; read_iter++) {
                         coax_ssize_t nr = coax_sock_read(c->fd, scratch, 65536);
                         if (nr > 0) {
                             ws_cb_ctx_t wctx = { .s = s, .c = c, .closed = false };

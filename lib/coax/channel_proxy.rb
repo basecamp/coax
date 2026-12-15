@@ -6,6 +6,9 @@ module Coax
   # Manages ActionCable Channel lifecycle with Tier 2 automatic stateless channel
   # hibernation and transparent lazy rehydration.
   class ChannelRuntime
+    MAX_IDENTIFIER_BYTES = 4_096
+    MAX_STREAM_BYTES = 4_096
+
     # Standard internal ActionCable::Channel::Base ivars that do not represent user state
     INTERNAL_IVARS = %i[
       @connection
@@ -32,9 +35,18 @@ module Coax
       @config = config
     end
 
-    def subscribe(record, identifier_str, server: nil)
+    def subscribe(record, identifier_str, server: nil, &before_subscribe)
+      return reject_subscription(record, identifier_str) unless identifier_str.is_a?(String) &&
+                                                                !identifier_str.empty? &&
+                                                                identifier_str.bytesize <= MAX_IDENTIFIER_BYTES
+
       params = parse_identifier(identifier_str)
-      return reject_subscription(record, identifier_str) unless params.is_a?(Hash) && params["channel"]
+      return reject_subscription(record, identifier_str) unless params.is_a?(Hash) && params["channel"].is_a?(String)
+
+      channel_class = resolve_channel_class(params["channel"])
+      return reject_subscription(record, identifier_str) unless channel_class
+
+      return :already_subscribed if record.subscribed?(identifier_str)
 
       limit = @config.max_subscriptions_per_connection.to_i
       if limit > 0 && record.subscription_limit_reached?(identifier_str, limit)
@@ -43,8 +55,9 @@ module Coax
         return reject_subscription(record, identifier_str)
       end
 
-      channel_class = resolve_channel_class(params["channel"])
-      return reject_subscription(record, identifier_str) unless channel_class
+      if before_subscribe && !before_subscribe.call
+        return reject_subscription(record, identifier_str)
+      end
 
       conn_obj = record.materialize_connection(server: server)
       channel = instantiate_channel(channel_class, conn_obj, identifier_str, params, record.conn_id)
@@ -131,6 +144,10 @@ module Coax
       end
     rescue JSON::ParserError
       nil
+    rescue StandardError => e
+      logger = @config.logger
+      logger.warn("[Coax] Channel action error (#{identifier_str}): #{e.class}: #{e.message}") if logger && logger.respond_to?(:warn)
+      nil
     end
 
     def teardown_connection(record, server: nil)
@@ -169,6 +186,10 @@ module Coax
       parsed = JSON.parse(str)
       parsed.is_a?(Hash) && parsed.respond_to?(:with_indifferent_access) ? parsed.with_indifferent_access : parsed
     rescue JSON::ParserError
+      nil
+    rescue StandardError => e
+      logger = @config.logger
+      logger.warn("[Coax] Channel action error (#{identifier_str}): #{e.class}: #{e.message}") if logger && logger.respond_to?(:warn)
       nil
     end
 
@@ -281,15 +302,20 @@ module Coax
       conn_id = instance_variable_get(:@coax_conn_id)
       return super unless target && conn_id
 
+      stream_name = broadcasting.to_s
+      if stream_name.empty? || stream_name.bytesize > ChannelRuntime::MAX_STREAM_BYTES
+        raise ArgumentError, "Stream name exceeds maximum length (#{ChannelRuntime::MAX_STREAM_BYTES} bytes)"
+      end
+
       cb = callback || block
       default_coder = coder.nil? || (defined?(ActiveSupport::JSON) && coder == ActiveSupport::JSON)
       if cb.nil? && default_coder
         # Fast path: pure native C pub/sub (hibernatable, zero-copy fan-out!)
-        target.subscribe(conn_id, broadcasting.to_s, @identifier)
+        target.subscribe(conn_id, stream_name, @identifier)
       else
         # Custom Ruby callback or coder: pin channel in Ruby for 100% compatibility
         @coax_pinned = true
-        target.subscribe_pinned(conn_id, broadcasting.to_s, @identifier, cb, coder)
+        target.subscribe_pinned(conn_id, stream_name, @identifier, cb, coder)
       end
     end
 

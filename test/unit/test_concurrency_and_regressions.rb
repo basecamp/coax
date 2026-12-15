@@ -8,6 +8,14 @@ class ConcurrencyAndRegressionsTest < Minitest::Test
     def subscribed
       stream_from "room:#{params['room']}"
     end
+
+    def boom(_data)
+      raise "intentional channel error"
+    end
+
+    def slow(_data)
+      sleep 0.05
+    end
   end
 
   class PinnedCallbackChannel < Coax::ChannelBase
@@ -248,5 +256,110 @@ class ConcurrencyAndRegressionsTest < Minitest::Test
     reactor = Coax::Native::Reactor.new(io_threads: 1)
     err = assert_raises(RuntimeError) { reactor.send(:initialize, io_threads: 1) }
     assert_match(/already initialized/i, err.message)
+  end
+
+  def test_empty_text_frames_and_action_exceptions_do_not_kill_workers
+    engine = make_engine(workers: 2, io_threads: 1)
+    s1, c1 = UNIXSocket.pair
+    engine.attach_socket(s1, connection_class: Coax::ConnectionBase)
+    assert_equal "welcome", ws_read_json(c1, timeout: 2.0)["type"]
+
+    ident = JSON.generate(channel: FastChannel.name, room: "boom")
+    send_masked_json(c1, command: "subscribe", identifier: ident)
+    assert_equal "confirm_subscription", ws_read_json(c1, timeout: 2.0)["type"]
+
+    # Send 6 empty text frames + 4 raising actions (previously 2 empty frames killed all 2 workers)
+    6.times { c1.write(ws_client_frame("")) }
+    4.times do
+      send_masked_json(c1, command: "message", identifier: ident, data: JSON.generate(action: "boom"))
+    end
+    sleep 0.1
+
+    # New client must still connect & subscribe immediately
+    s2, c2 = UNIXSocket.pair
+    engine.attach_socket(s2, connection_class: Coax::ConnectionBase)
+    assert_equal "welcome", ws_read_json(c2, timeout: 2.0)["type"]
+    send_masked_json(c2, command: "subscribe", identifier: ident)
+    assert_equal "confirm_subscription", ws_read_json(c2, timeout: 2.0)["type"]
+  ensure
+    c1&.close rescue nil
+    c2&.close rescue nil
+    engine&.stop
+  end
+
+  def test_junk_subscribe_flood_does_not_stall_new_clients
+    cfg = Coax::Configuration.new
+    cfg.io_threads = 1
+    cfg.worker_threads = 2
+    cfg.heartbeat_interval_ms = 60_000
+    cfg.max_connects_per_sec = 0.0
+    cfg.max_subscribes_per_sec = 300.0
+    cfg.max_pending_messages_per_connection = 2_000
+    engine = Coax::Engine.new(cfg).start
+
+    s1, c1 = UNIXSocket.pair
+    engine.attach_socket(s1, connection_class: Coax::ConnectionBase)
+    assert_equal "welcome", ws_read_json(c1, timeout: 2.0)["type"]
+
+    # Flood 500 junk subscribes + 20 oversized identifiers
+    junk = ws_client_frame(JSON.generate(command: "subscribe", identifier: "x"))
+    500.times { c1.write(junk) }
+    oversized = ws_client_frame(JSON.generate(command: "subscribe", identifier: "a" * 5000))
+    20.times { c1.write(oversized) }
+
+    # A new client must get welcome & valid subscription promptly (< 1s, not ~9.5s!)
+    t0 = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+    s2, c2 = UNIXSocket.pair
+    engine.attach_socket(s2, connection_class: Coax::ConnectionBase)
+    welcome = ws_read_json(c2, timeout: 1.5)
+    elapsed = Process.clock_gettime(Process::CLOCK_MONOTONIC) - t0
+    assert_equal "welcome", welcome["type"]
+    assert_operator elapsed, :<, 1.0, "Junk subscribe flood stalled new client for #{elapsed}s"
+
+    valid_ident = JSON.generate(channel: FastChannel.name, room: "clean")
+    send_masked_json(c2, command: "subscribe", identifier: valid_ident)
+    assert_equal "confirm_subscription", ws_read_json(c2, timeout: 1.5)["type"]
+  ensure
+    c1&.close rescue nil
+    c2&.close rescue nil
+    engine&.stop
+  end
+
+  def test_per_connection_work_queue_cap_evicts_abusive_client
+    cfg = Coax::Configuration.new
+    cfg.io_threads = 1
+    cfg.worker_threads = 1
+    cfg.heartbeat_interval_ms = 60_000
+    cfg.max_connects_per_sec = 0.0
+    cfg.max_subscribes_per_sec = 0.0
+    cfg.max_pending_messages_per_connection = 6
+    engine = Coax::Engine.new(cfg).start
+
+    s1, c1 = UNIXSocket.pair
+    engine.attach_socket(s1, connection_class: Coax::ConnectionBase)
+    assert_equal "welcome", ws_read_json(c1, timeout: 2.0)["type"]
+
+    ident = JSON.generate(channel: FastChannel.name, room: "slow")
+    send_masked_json(c1, command: "subscribe", identifier: ident)
+    assert_equal "confirm_subscription", ws_read_json(c1, timeout: 2.0)["type"]
+
+    # Blast 30 slow action frames -> exceeds per-connection queue cap (6) and closes with 1008
+    frame = ws_client_frame(JSON.generate(command: "message", identifier: ident, data: JSON.generate(action: "slow")))
+    30.times { c1.write(frame) rescue break }
+
+    closed_with_1008 = false
+    deadline = Process.clock_gettime(Process::CLOCK_MONOTONIC) + 2.0
+    while Process.clock_gettime(Process::CLOCK_MONOTONIC) < deadline
+      msg = ws_read_json(c1, timeout: 0.5)
+      break if msg.nil?
+      if msg["__close__"] == 1008
+        closed_with_1008 = true
+        break
+      end
+    end
+    assert closed_with_1008, "Abusive client should be closed with 1008 policy violation"
+  ensure
+    c1&.close rescue nil
+    engine&.stop
   end
 end

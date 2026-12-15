@@ -5,6 +5,9 @@
 #include "buf.h"
 #include "conn.h"
 
+#define COAX_MAX_STREAM_LEN 4096U
+#define COAX_MAX_IDENT_LEN  4096U
+
 typedef void (*coax_stream_empty_fn)(const char *stream, size_t stream_len, void *ctx);
 typedef void (*coax_deliver_fn)(uint64_t conn_id, coax_buf_t *frame, void *ctx);
 
@@ -21,7 +24,7 @@ typedef struct coax_ident_entry {
 
 typedef struct coax_ident_group {
     uint32_t ident_id;
-    uint64_t *conns;
+    coax_conn_t **conns;
     uint32_t count;
     uint32_t cap;
     struct coax_ident_group *next;
@@ -38,6 +41,10 @@ typedef struct coax_stream_entry {
 } coax_stream_entry_t;
 
 typedef struct coax_pubsub {
+    /* Random SipHash-2-4 seed per pubsub instance (prevents hash-flooding DoS) */
+    uint64_t hash_k0;
+    uint64_t hash_k1;
+
     /* Identifier intern table */
     coax_ident_entry_t **ident_buckets;
     uint32_t ident_bucket_count;

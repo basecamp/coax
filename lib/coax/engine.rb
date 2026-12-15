@@ -162,6 +162,8 @@ module Coax
             protocol: protocol,
             server: server,
             max_pre_auth_messages: @config.max_pre_auth_messages,
+            max_pending_messages: @config.max_pending_messages_per_connection,
+            max_pending_bytes: @config.max_pending_bytes_per_connection,
             state_mutex: @gate_mutexes[conn_id & 15]
           )
           @connections[conn_id] = record
@@ -202,6 +204,8 @@ module Coax
             protocol: protocol,
             server: server,
             max_pre_auth_messages: @config.max_pre_auth_messages,
+            max_pending_messages: @config.max_pending_messages_per_connection,
+            max_pending_bytes: @config.max_pending_bytes_per_connection,
             state_mutex: @gate_mutexes[conn_id & 15]
           )
           @connections[conn_id] = record
@@ -294,19 +298,32 @@ module Coax
 
     def dispatcher_loop
       while @running
-        evt = @reactor.pop_event(100)
-        next unless evt
+        begin
+          evt = @reactor.pop_event(100)
+          next unless evt
 
-        type, conn_id, close_code, data = evt
-        case type
-        when :message
-          @work_queue.push([:message, conn_id, data])
-        when :close
-          @work_queue.push([:close, conn_id, close_code])
-        when :stream_activated
-          @adapter_bridge.on_stream_activated(data)
-        when :stream_deactivated
-          @adapter_bridge.on_stream_deactivated(data)
+          type, conn_id, close_code, data = evt
+          case type
+          when :message
+            record = @conn_mutex.synchronize { @connections[conn_id] }
+            next unless record
+            bytes = data ? data.bytesize : 0
+            case record.enqueue_pending_message!(bytes)
+            when :ok
+              @work_queue.push([:message, conn_id, data, record, bytes])
+            when :overflow
+              log_warn("Per-connection message queue limit exceeded for connection #{conn_id}")
+              close_conn(conn_id, 1008, "message queue exceeded")
+            end
+          when :close
+            @work_queue.push([:close, conn_id, close_code])
+          when :stream_activated
+            @adapter_bridge.on_stream_activated(data)
+          when :stream_deactivated
+            @adapter_bridge.on_stream_deactivated(data)
+          end
+        rescue StandardError => e
+          log_warn("Dispatcher error: #{e.class}: #{e.message}")
         end
       end
     end
@@ -315,13 +332,21 @@ module Coax
       while (job = @work_queue.pop)
         break if job == :shutdown
 
-        case job[0]
-        when :connect
-          handle_connect(job[1], job[2])
-        when :message
-          handle_message(job[1], job[2])
-        when :close
-          handle_close(job[1], job[2])
+        begin
+          case job[0]
+          when :connect
+            handle_connect(job[1], job[2])
+          when :message
+            begin
+              handle_message(job[1], job[2])
+            ensure
+              job[3]&.dequeue_pending_message!(job[4].to_i)
+            end
+          when :close
+            handle_close(job[1], job[2])
+          end
+        rescue StandardError => e
+          log_warn("Worker error (#{job[0]}): #{e.class}: #{e.message}")
         end
       end
     end
@@ -406,6 +431,7 @@ module Coax
 
     def process_authenticated_message(record, raw_json)
       return if record.closed?
+      return unless raw_json.is_a?(String) && !raw_json.empty?
       conn_id = record.conn_id
 
       msg = JSON.parse(raw_json)
@@ -417,8 +443,9 @@ module Coax
 
       case command
       when "subscribe"
-        return unless wait_for_token(:subscribe)
-        mode = @channel_runtime.subscribe(record, identifier, server: record.server)
+        mode = @channel_runtime.subscribe(record, identifier, server: record.server) do
+          @reactor.take_subscribe_token?
+        end
         @conn_mutex.synchronize do
           @hibernated_count += 1 if mode == :hibernated
           @pinned_count += 1 if mode == :pinned

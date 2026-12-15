@@ -588,6 +588,69 @@ static void test_add_conn_racing_stop_no_deadlock(void) {
 #endif
 }
 
+static void test_pubsub_length_caps_rehash_and_o1_churn(void) {
+    coax_conn_pool_t pool;
+    coax_pubsub_t ps;
+    assert(coax_conn_pool_init(&pool, 65536, 65536) == 0);
+    assert(coax_pubsub_init(&ps) == 0);
+    ps.max_subs_per_conn = 5000;
+
+    coax_conn_t *c = coax_conn_alloc(&pool, COAX_INVALID_SOCK);
+    assert(c != NULL);
+
+    /* Length caps reject > 4096 byte stream or identifier */
+    char big[5000];
+    memset(big, 'a', sizeof(big));
+    assert(coax_pubsub_subscribe(&ps, c, big, sizeof(big), "id", 2, NULL) == false);
+    assert(coax_pubsub_subscribe(&ps, c, "st", 2, big, sizeof(big), NULL) == false);
+    assert(ps.stream_count == 0 && ps.ident_count == 0);
+
+    /* Dynamic bucket rehashing on > 2x load factor */
+    for (int i = 0; i < 4500; i++) {
+        char sname[32], iname[32];
+        int sl = snprintf(sname, sizeof(sname), "stream_%d", i);
+        int il = snprintf(iname, sizeof(iname), "{\"id\":%d}", i);
+        assert(coax_pubsub_subscribe(&ps, c, sname, (size_t)sl, iname, (size_t)il, NULL));
+    }
+    assert(ps.ident_bucket_count > 1024);
+    assert(ps.stream_bucket_count > 2048);
+    coax_pubsub_unsubscribe_conn(&ps, c, NULL, NULL);
+    coax_conn_free(&pool, c);
+    assert(ps.stream_count == 0 && ps.ident_count == 0 && ps.total_subscriptions == 0);
+
+    /* O(1) swap-delete index consistency across 500 subscribers on a shared stream */
+    coax_conn_t *conns[500];
+    for (int i = 0; i < 500; i++) {
+        conns[i] = coax_conn_alloc(&pool, COAX_INVALID_SOCK);
+        assert(coax_pubsub_subscribe(&ps, conns[i], "popular", 7, "{\"c\":\"Pop\"}", 11, NULL));
+        /* Duplicate subscribe is O(1) no-op */
+        assert(coax_pubsub_subscribe(&ps, conns[i], "popular", 7, "{\"c\":\"Pop\"}", 11, NULL));
+    }
+    assert(ps.total_subscriptions == 500);
+
+    /* Remove all even-indexed connections (exercises swap-delete & group_idx updates) */
+    for (int i = 0; i < 500; i += 2) {
+        assert(coax_pubsub_unsubscribe(&ps, conns[i], "popular", 7, "{\"c\":\"Pop\"}", 11, NULL));
+        coax_conn_free(&pool, conns[i]);
+    }
+    assert(ps.total_subscriptions == 250);
+
+    ps_deliver_ctx_t d = {0};
+    uint32_t delivered = coax_pubsub_broadcast(&ps, "popular", 7, "{\"ok\":1}", 8, ps_deliver, &d);
+    assert(delivered == 250 && d.count == 250);
+    coax_buf_unref(d.last_frame);
+
+    for (int i = 1; i < 500; i += 2) {
+        coax_pubsub_unsubscribe_conn(&ps, conns[i], NULL, NULL);
+        coax_conn_free(&pool, conns[i]);
+    }
+    assert(ps.total_subscriptions == 0 && ps.stream_count == 0 && ps.ident_count == 0);
+
+    coax_pubsub_destroy(&ps);
+    coax_conn_pool_destroy(&pool);
+    printf("  [PASS] test_pubsub_length_caps_rehash_and_o1_churn\n");
+}
+
 int main(void) {
     printf("Running Coax C11 unit tests...\n");
     test_ws_accept_key();
@@ -601,6 +664,7 @@ int main(void) {
     test_ws_header_no_eager_allocation();
     test_close_followed_by_large_header_no_leak();
     test_add_conn_racing_stop_no_deadlock();
+    test_pubsub_length_caps_rehash_and_o1_churn();
     printf("All C11 tests passed!\n");
     return 0;
 }

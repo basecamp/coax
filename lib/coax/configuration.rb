@@ -18,6 +18,8 @@ module Coax
       max_pending_handshakes
       max_subscriptions_per_connection
       max_pending_events
+      max_pending_messages_per_connection
+      max_pending_bytes_per_connection
       max_pre_auth_messages
       drain_timeout
       hibernation
@@ -55,6 +57,8 @@ module Coax
       @max_pending_handshakes = 10_000
       @max_subscriptions_per_connection = 1_024
       @max_pending_events = 65_536
+      @max_pending_messages_per_connection = 128
+      @max_pending_bytes_per_connection = 4 * 1024 * 1024
       @max_pre_auth_messages = 64
       @drain_timeout = 10
       @hibernation = true

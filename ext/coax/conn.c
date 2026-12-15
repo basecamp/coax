@@ -223,11 +223,18 @@ int coax_conn_flush(coax_conn_t *c) {
 
 #define COAX_DEFAULT_MAX_SUBS_PER_CONN 1024U
 
-bool coax_conn_add_sub(coax_conn_t *c, uint32_t stream_id, uint32_t ident_id, uint32_t max_subs) {
+coax_conn_sub_t *coax_conn_find_sub(coax_conn_t *c, uint32_t stream_id, uint32_t ident_id) {
     for (uint16_t i = 0; i < c->sub_count; i++) {
         if (c->subs[i].stream_id == stream_id && c->subs[i].ident_id == ident_id) {
-            return true; /* Already subscribed */
+            return &c->subs[i];
         }
+    }
+    return NULL;
+}
+
+bool coax_conn_add_sub(coax_conn_t *c, uint32_t stream_id, uint32_t ident_id, uint32_t max_subs) {
+    if (coax_conn_find_sub(c, stream_id, ident_id) != NULL) {
+        return true; /* Already subscribed */
     }
     uint32_t limit = max_subs > 0 ? max_subs : COAX_DEFAULT_MAX_SUBS_PER_CONN;
     if (limit > 65535U) limit = 65535U;
@@ -243,6 +250,7 @@ bool coax_conn_add_sub(coax_conn_t *c, uint32_t stream_id, uint32_t ident_id, ui
     }
     c->subs[c->sub_count].stream_id = stream_id;
     c->subs[c->sub_count].ident_id = ident_id;
+    c->subs[c->sub_count].group_idx = 0;
     c->sub_count++;
     return true;
 }
