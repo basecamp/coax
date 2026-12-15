@@ -5,7 +5,8 @@ require_relative "lib/coax/version"
 Gem::Specification.new do |spec|
   spec.name = "coax"
   spec.version = Coax::VERSION
-  spec.authors = ["Coax Contributors"]
+  spec.authors = ["Stanko K.R."]
+  spec.email = "stanko@37signals.com"
   spec.summary = "Native C11 accelerator for Rails ActionCable"
   spec.description = <<~DESC
     Coax is a drop-in native C11 accelerator for Rails ActionCable that slashes
@@ -18,7 +19,8 @@ Gem::Specification.new do |spec|
 
   spec.metadata = {
     "source_code_uri" => spec.homepage,
-    "bug_tracker_uri" => "#{spec.homepage}/issues"
+    "bug_tracker_uri" => "#{spec.homepage}/issues",
+    "rubygems_mfa_required" => "true"
   }
 
   spec.files = Dir.glob("lib/**/*.rb") +
