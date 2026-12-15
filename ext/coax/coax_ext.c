@@ -82,8 +82,7 @@ static VALUE rb_reactor_initialize(int argc, VALUE *argv, VALUE self) {
     coax_reactor_t *old = NULL;
     TypedData_Get_Struct(self, coax_reactor_t, &coax_reactor_type, old);
     if (old) {
-        RTYPEDDATA_DATA(self) = NULL;
-        coax_reactor_destroy(old);
+        rb_raise(rb_eRuntimeError, "Coax::Native::Reactor already initialized");
     }
 
     coax_reactor_t *r = coax_reactor_create(&cfg);

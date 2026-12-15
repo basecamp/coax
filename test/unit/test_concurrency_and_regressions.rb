@@ -243,4 +243,10 @@ class ConcurrencyAndRegressionsTest < Minitest::Test
   ensure
     engine&.stop
   end
+
+  def test_reactor_reinitialize_raises
+    reactor = Coax::Native::Reactor.new(io_threads: 1)
+    err = assert_raises(RuntimeError) { reactor.send(:initialize, io_threads: 1) }
+    assert_match(/already initialized/i, err.message)
+  end
 end
