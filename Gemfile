@@ -4,6 +4,11 @@ source "https://rubygems.org"
 
 gemspec
 
+group :development do
+  gem "rake-compiler", ">= 1.2.7"
+  gem "rake-compiler-dock", ">= 1.12.0"
+end
+
 group :development, :test do
   gem "rake"
   gem "minitest", "~> 5.25"

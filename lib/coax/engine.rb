@@ -1,7 +1,12 @@
 # frozen_string_literal: true
 
 require "json"
-require_relative "coax_ext"
+begin
+  RUBY_VERSION =~ /(\d+\.\d+)/
+  require_relative "#{Regexp.last_match(1)}/coax_ext"
+rescue LoadError
+  require_relative "coax_ext"
+end
 require_relative "configuration"
 require_relative "adapter_bridge"
 require_relative "connection_proxy"

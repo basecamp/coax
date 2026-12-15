@@ -1,7 +1,20 @@
 # frozen_string_literal: true
 
 require "rake/testtask"
+require "rubygems/package_task"
 require "rbconfig"
+
+COAX_GEMSPEC = Gem::Specification.load(File.expand_path("coax.gemspec", __dir__))
+
+COAX_NATIVE_PLATFORMS = %w[
+  x86_64-linux-gnu
+  aarch64-linux-gnu
+  x86_64-linux-musl
+  aarch64-linux-musl
+  arm64-darwin
+  x86_64-darwin
+  x64-mingw-ucrt
+].freeze
 
 def coax_host_os
   RbConfig::CONFIG["host_os"]
@@ -36,16 +49,37 @@ def coax_c_libs
   coax_windows? ? "-lws2_32 -lbcrypt" : ""
 end
 
-desc "Compile the C11 native extension"
-task :compile do
-  Dir.chdir("ext/coax") do
-    sh RbConfig.ruby, "extconf.rb" unless File.exist?("Makefile")
-    sh "make"
+Gem::PackageTask.new(COAX_GEMSPEC) do |pkg|
+  pkg.need_tar = false
+  pkg.need_zip = false
+end
+
+begin
+  require "rake/extensiontask"
+
+  Rake::ExtensionTask.new("coax_ext", COAX_GEMSPEC) do |ext|
+    ext.ext_dir = "ext/coax"
+    ext.lib_dir = "lib/coax"
+    ext.cross_compile = true
+    ext.cross_platform = COAX_NATIVE_PLATFORMS
+    ext.cross_compiling do |spec|
+      spec.extensions = []
+      spec.files.reject! { |f| f.start_with?("ext/") }
+      spec.required_ruby_version = [">= 4.0.0", "< 4.1.dev"]
+    end
   end
-  ext_so = Dir.glob("ext/coax/coax_ext.{so,bundle,dll}").first
-  if ext_so
-    mkdir_p "lib/coax"
-    cp ext_so, "lib/coax/"
+rescue LoadError
+  desc "Compile the C11 native extension"
+  task :compile do
+    Dir.chdir("ext/coax") do
+      sh RbConfig.ruby, "extconf.rb" unless File.exist?("Makefile")
+      sh "make"
+    end
+    ext_so = Dir.glob("ext/coax/coax_ext.{so,bundle,dll}").first
+    if ext_so
+      mkdir_p "lib/coax"
+      cp ext_so, "lib/coax/"
+    end
   end
 end
 
@@ -55,7 +89,9 @@ task :clean do
     sh "make clean" if File.exist?("Makefile")
     rm_f %w[Makefile mkmf.log coax_ext.so coax_ext.bundle coax_ext.dll]
   end
+  rm_rf %w[tmp pkg]
   rm_f Dir.glob("lib/coax/coax_ext.{so,bundle,dll}")
+  rm_rf Dir.glob("lib/coax/[0-9].*")
   rm_f %w[test/c/test_coax test/c/test_coax.exe test/c/test_coax_poll test/c/test_coax_tsan test/c/fuzz_ws test/c/fuzz_ws.exe]
 end
 
@@ -124,5 +160,88 @@ end
 
 desc "Run all C11 extension, portable poll, TSan, fuzzer, Ruby unit, Rails integration, and JS E2E tests"
 task test: [:compile, :test_c, :test_c_poll, :test_c_tsan, :test_fuzz, :test_ruby]
+
+namespace :package do
+  desc "Build the source (ruby) fallback gem into pkg/"
+  task :source do
+    mkdir_p "pkg"
+    gem_file = "pkg/coax-#{COAX_GEMSPEC.version}.gem"
+    sh "gem", "build", "coax.gemspec", "--output", gem_file
+  end
+
+  desc "Cross-compile precompiled native gems for all major platforms via rake-compiler-dock"
+  task :native do
+    require "rake_compiler_dock"
+
+    platforms =
+      if ENV["PLATFORMS"] && !ENV["PLATFORMS"].empty?
+        ENV["PLATFORMS"].split(",").map(&:strip)
+      else
+        COAX_NATIVE_PLATFORMS
+      end
+
+    mkdir_p "pkg"
+    platforms.each do |platform|
+      puts "\n==> Building precompiled gem for #{platform}..."
+      ruby_cc_filter = 'puts ENV.fetch("RUBY_CC_VERSION").split(":").select { |v| Gem::Version.new(v) >= Gem::Version.new("4.0.0") }.join(":")'
+      cmd = <<~SH.tr("\n", " ").strip
+        RUBY_CC_VERSION=$(ruby -e '#{ruby_cc_filter}')
+        rake native:#{platform} pkg/coax-#{COAX_GEMSPEC.version}-#{platform}.gem
+      SH
+      RakeCompilerDock.sh(cmd, platform: platform)
+    end
+  end
+
+  desc "Build source gem + all precompiled platform gems into pkg/"
+  task all: [:source, :native]
+end
+
+desc "Build and publish source + precompiled platform gems to RubyGems (set DRY_RUN=1 to build without pushing)"
+task :publish do
+  unless ENV["ALLOW_DIRTY"] == "1"
+    status = `git status --porcelain`.strip
+    abort "Working tree is dirty. Commit or stash changes first (or set ALLOW_DIRTY=1)." unless status.empty?
+  end
+
+  version = COAX_GEMSPEC.version.to_s
+  tag = "v#{version}"
+  dry_run = ENV["DRY_RUN"] == "1"
+
+  platforms =
+    if ENV["PLATFORMS"] && !ENV["PLATFORMS"].empty?
+      ENV["PLATFORMS"].split(",").map(&:strip)
+    else
+      COAX_NATIVE_PLATFORMS
+    end
+
+  rm_rf "pkg"
+  Rake::Task["package:all"].invoke
+
+  expected_gems = ["pkg/coax-#{version}.gem"] + platforms.map { |p| "pkg/coax-#{version}-#{p}.gem" }
+  missing = expected_gems.reject { |path| File.exist?(path) }
+  abort "Missing expected gem artifacts:\n  #{missing.join("\n  ")}" unless missing.empty?
+
+  puts "\n==> Built #{expected_gems.size} gems for coax #{version}:"
+  expected_gems.each do |path|
+    size_kb = (File.size(path) / 1024.0).round(1)
+    puts "  #{path} (#{size_kb} KB)"
+  end
+
+  if dry_run
+    puts "\nDRY_RUN=1 set — skipping `gem push` and git tag `#{tag}`."
+    next
+  end
+
+  expected_gems.each do |path|
+    sh "gem", "push", path
+  end
+
+  unless ENV["SKIP_TAG"] == "1"
+    unless system("git", "rev-parse", "-q", "--verify", "refs/tags/#{tag}", out: File::NULL, err: File::NULL)
+      sh "git", "tag", "-a", tag, "-m", "Release #{version}"
+      sh "git", "push", "origin", tag
+    end
+  end
+end
 
 task default: :test

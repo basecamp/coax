@@ -6,6 +6,9 @@
 ext/coax/Makefile
 ext/coax/mkmf.log
 lib/coax/coax_ext.*
+lib/coax/[0-9].*/
+pkg/
+tmp/
 test/c/test_coax
 test/c/test_coax.exe
 test/c/test_coax_poll

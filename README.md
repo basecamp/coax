@@ -4,7 +4,7 @@ ActionCable, just faster and more efficient.
 
 ## Installation
 
-Add it to your `Gemfile`:
+Add it:
 
 ```bash
 bundle add coax
@@ -16,7 +16,8 @@ ActionCable automatically uses Coax. There's nothing to change or configure. All
 
 In our 1,000-client Campfire benchmarks on 4 cores, Coax delivers **10× higher broadcast throughput**, **4–6× lower latency**, for **1.7× less memory**. On CPU-heavy channel actions it delivers **2.9× higher throughput**.
 
-See the [benchmark guide](./docs/benchmark.md) for the full breakdown, and the [architecture guide](./docs/architecture.md) for how it works.
+See the [benchmarks](./docs/benchmark.md) for a detailed breakdown of the improvements Coax can bring.
+Check out the [architecture doc](./docs/architecture.md) to learn how it works.
 
 ### Additional features
 

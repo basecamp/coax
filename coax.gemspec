@@ -16,7 +16,15 @@ Gem::Specification.new do |spec|
   spec.license = "MIT"
   spec.required_ruby_version = ">= 4.0.0"
 
-  spec.files = Dir.glob("{lib,ext,plans}/**/*") + %w[README.md Rakefile Gemfile coax.gemspec]
+  spec.metadata = {
+    "source_code_uri" => spec.homepage,
+    "bug_tracker_uri" => "#{spec.homepage}/issues"
+  }
+
+  spec.files = Dir.glob("lib/**/*.rb") +
+               Dir.glob("ext/coax/**/*.{c,h,rb}") +
+               Dir.glob("docs/**/*").select { |f| File.file?(f) } +
+               %w[README.md LICENSE coax.gemspec]
   spec.require_paths = ["lib"]
   spec.extensions = ["ext/coax/extconf.rb"]
 
