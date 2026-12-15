@@ -106,7 +106,11 @@ class ConcurrencyAndRegressionsTest < Minitest::Test
 
     clients.each do |c_sock|
       frames = []
-      5.times { frames << ws_read_json(c_sock, timeout: 3.0) }
+      5.times do
+        f = ws_read_json(c_sock, timeout: 2.0)
+        break unless f
+        frames << f
+      end
       assert_equal 1, frames.count { |f| f && f["type"] == "welcome" }
       assert_equal 4, frames.count { |f| f && f["type"] == "confirm_subscription" }
       c_sock.close
