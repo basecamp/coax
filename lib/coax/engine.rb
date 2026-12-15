@@ -141,8 +141,32 @@ module Coax
       protocol = Coax::Native.ws_select_protocol(env["HTTP_SEC_WEBSOCKET_PROTOCOL"])
       handshake_resp = Coax::Native.ws_handshake_response(ws_key, protocol)
 
+      # Snapshot Rack env before hijacking/returning [-1, {}, []] so Puma recycling `env`
+      # cannot wipe headers/cookies before the worker thread runs `connect`.
+      env_snapshot = env.dup
+      env_snapshot.delete("rack.hijack")
+      env_snapshot.delete("rack.hijack_io")
+      env_snapshot.delete("puma.socket")
+
       io = hijack.call
-      conn_id = @reactor.add_fd(io.fileno, handshake_resp, true)
+      record = nil
+      conn_id = nil
+      @conn_mutex.synchronize do
+        conn_id = @reactor.add_fd(io.fileno, handshake_resp, true)
+        if conn_id
+          record = ConnectionRecord.new(
+            conn_id: conn_id,
+            engine: self,
+            connection_class: connection_class,
+            env: env_snapshot,
+            protocol: protocol,
+            server: server,
+            max_pre_auth_messages: @config.max_pre_auth_messages,
+            state_mutex: @gate_mutexes[conn_id & 15]
+          )
+          @connections[conn_id] = record
+        end
+      end
       io.close rescue nil
 
       unless conn_id
@@ -150,24 +174,6 @@ module Coax
         return [-1, {}, []]
       end
 
-      # Snapshot Rack env before returning [-1, {}, []] so Puma recycling `env`
-      # cannot wipe headers/cookies before the worker thread runs `connect`.
-      env_snapshot = env.dup
-      env_snapshot.delete("rack.hijack")
-      env_snapshot.delete("rack.hijack_io")
-      env_snapshot.delete("puma.socket")
-
-      record = ConnectionRecord.new(
-        conn_id: conn_id,
-        engine: self,
-        connection_class: connection_class,
-        env: env_snapshot,
-        protocol: protocol,
-        server: server,
-        max_pre_auth_messages: @config.max_pre_auth_messages,
-        state_mutex: @gate_mutexes[conn_id & 15]
-      )
-      @conn_mutex.synchronize { @connections[conn_id] = record }
       @work_queue.push([:connect, record, server])
 
       [-1, {}, []]
@@ -178,31 +184,35 @@ module Coax
       start unless @running
       return nil unless @reactor.try_admit?
 
-      conn_id = @reactor.add_fd(io.fileno, handshake_response, true)
+      env_snapshot = env.dup
+      env_snapshot.delete("rack.hijack")
+      env_snapshot.delete("rack.hijack_io")
+      env_snapshot.delete("puma.socket")
+
+      record = nil
+      conn_id = nil
+      @conn_mutex.synchronize do
+        conn_id = @reactor.add_fd(io.fileno, handshake_response, true)
+        if conn_id
+          record = ConnectionRecord.new(
+            conn_id: conn_id,
+            engine: self,
+            connection_class: connection_class,
+            env: env_snapshot,
+            protocol: protocol,
+            server: server,
+            max_pre_auth_messages: @config.max_pre_auth_messages,
+            state_mutex: @gate_mutexes[conn_id & 15]
+          )
+          @connections[conn_id] = record
+        end
+      end
       io.close rescue nil
       unless conn_id
         @reactor.handshake_done
         return nil
       end
 
-      # Snapshot Rack env before returning [-1, {}, []] so Puma recycling `env`
-      # cannot wipe headers/cookies before the worker thread runs `connect`.
-      env_snapshot = env.dup
-      env_snapshot.delete("rack.hijack")
-      env_snapshot.delete("rack.hijack_io")
-      env_snapshot.delete("puma.socket")
-
-      record = ConnectionRecord.new(
-        conn_id: conn_id,
-        engine: self,
-        connection_class: connection_class,
-        env: env_snapshot,
-        protocol: protocol,
-        server: server,
-        max_pre_auth_messages: @config.max_pre_auth_messages,
-        state_mutex: @gate_mutexes[conn_id & 15]
-      )
-      @conn_mutex.synchronize { @connections[conn_id] = record }
       @work_queue.push([:connect, record, server])
       conn_id
     end
