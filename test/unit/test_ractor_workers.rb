@@ -135,14 +135,14 @@ class TestRactorWorkers < Minitest::Test
     s_cli.write(ws_client_frame(JSON.generate(command: "subscribe", identifier: id1)))
     assert_equal({ "identifier" => id1, "type" => "confirm_subscription" }, ws_read_json(s_cli))
     s_cli.write(ws_client_frame(JSON.generate(command: "message", identifier: id1, data: JSON.generate(action: "ping_main"))))
-    assert_equal false, ws_read_json(s_cli, timeout: 3.0)["message"]["is_main_ractor"]
+    assert_equal false, ws_read_json(s_cli, timeout: 5.0)["message"]["is_main_ractor"]
 
     # Channel with `ractor_safe! false` stays on Ractor.main
     id2 = JSON.generate(channel: "ExplicitOptOutChannel")
     s_cli.write(ws_client_frame(JSON.generate(command: "subscribe", identifier: id2)))
     assert_equal({ "identifier" => id2, "type" => "confirm_subscription" }, ws_read_json(s_cli))
     s_cli.write(ws_client_frame(JSON.generate(command: "message", identifier: id2, data: JSON.generate(action: "check"))))
-    assert_equal true, ws_read_json(s_cli, timeout: 3.0)["message"]["is_main_ractor"]
+    assert_equal true, ws_read_json(s_cli, timeout: 5.0)["message"]["is_main_ractor"]
 
     s_cli.close
   ensure

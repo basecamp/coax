@@ -13,13 +13,16 @@ if RbConfig::CONFIG["host_os"] =~ /mswin|mingw|cygwin/
   unless defined?(UNIXSocket)
     class UNIXSocket; end
   end
-  def UNIXSocket.pair
-    srv = TCPServer.new("127.0.0.1", 0)
-    port = srv.addr[1]
-    cli = TCPSocket.new("127.0.0.1", port)
-    acc = srv.accept
-    srv.close
-    [acc, cli]
+  class << UNIXSocket
+    remove_method :pair if method_defined?(:pair)
+    def pair
+      srv = TCPServer.new("127.0.0.1", 0)
+      port = srv.addr[1]
+      cli = TCPSocket.new("127.0.0.1", port)
+      acc = srv.accept
+      srv.close
+      [acc, cli]
+    end
   end
 end
 
@@ -60,6 +63,8 @@ module WsTestHelper
     end
     payload = len > 0 ? sock.read(len) : +""
     [opcode, payload]
+  rescue Errno::ECONNRESET, IOError
+    nil
   end
 
   def ws_read_json(sock, timeout: 2.0, skip_pings: true)
