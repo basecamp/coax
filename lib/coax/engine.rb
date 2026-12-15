@@ -40,12 +40,13 @@ module Coax
     def start
       return self if @running
       @running = true
-      @reactor.start
 
       if @config.ractor_workers.to_i > 0 && defined?(Ractor)
         @ractor_pool = RactorPool.new(@reactor, size: @config.ractor_workers.to_i)
         @ractor_pool.start
       end
+
+      @reactor.start
 
       @config.worker_threads.times do |i|
         @workers << Thread.new do

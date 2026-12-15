@@ -120,45 +120,32 @@ class TestRactorWorkers < Minitest::Test
   end
 
   def test_ractor_default_channels_runs_unannotated_channels_in_ractors_and_respects_opt_out
-    require "timeout"
-    Timeout.timeout(15) do
-      cfg = Coax::Configuration.new
-      cfg.heartbeat_interval_ms = 60_000
-      cfg.auto_configure!(ractorize: true, cpu_count: 2)
-      eng = Coax::Engine.new(cfg)
-      $stderr.puts "[ractor-diag] starting eng (ractor_workers=#{cfg.ractor_workers} default=#{cfg.ractor_default_channels})"
-      eng.start
-      $stderr.puts "[ractor-diag] eng started"
+    cfg = Coax::Configuration.new
+    cfg.heartbeat_interval_ms = 60_000
+    cfg.auto_configure!(ractorize: true, cpu_count: 2)
+    eng = Coax::Engine.new(cfg)
+    eng.start
 
-      s_srv, s_cli = UNIXSocket.pair
-      eng.attach_socket(s_srv, connection_class: RactorTestConn, env: { "HTTP_X_USER_ID" => "r_user" })
-      assert_equal({ "type" => "welcome" }, ws_read_json(s_cli))
-      $stderr.puts "[ractor-diag] got welcome"
+    s_srv, s_cli = UNIXSocket.pair
+    eng.attach_socket(s_srv, connection_class: RactorTestConn, env: { "HTTP_X_USER_ID" => "r_user" })
+    assert_equal({ "type" => "welcome" }, ws_read_json(s_cli))
 
-      # Unannotated channel runs on Ractor automatically when ractorize: true
-      id1 = JSON.generate(channel: "MainRactorOnlyChannel")
-      s_cli.write(ws_client_frame(JSON.generate(command: "subscribe", identifier: id1)))
-      assert_equal({ "identifier" => id1, "type" => "confirm_subscription" }, ws_read_json(s_cli))
-      $stderr.puts "[ractor-diag] got confirm1"
-      s_cli.write(ws_client_frame(JSON.generate(command: "message", identifier: id1, data: JSON.generate(action: "ping_main"))))
-      reply1 = ws_read_json(s_cli, timeout: 5.0)
-      $stderr.puts "[ractor-diag] reply1=#{reply1.inspect}"
-      assert_equal false, reply1["message"]["is_main_ractor"]
+    # Unannotated channel runs on Ractor automatically when ractorize: true
+    id1 = JSON.generate(channel: "MainRactorOnlyChannel")
+    s_cli.write(ws_client_frame(JSON.generate(command: "subscribe", identifier: id1)))
+    assert_equal({ "identifier" => id1, "type" => "confirm_subscription" }, ws_read_json(s_cli))
+    s_cli.write(ws_client_frame(JSON.generate(command: "message", identifier: id1, data: JSON.generate(action: "ping_main"))))
+    assert_equal false, ws_read_json(s_cli, timeout: 5.0)["message"]["is_main_ractor"]
 
-      # Channel with `ractor_safe! false` stays on Ractor.main
-      id2 = JSON.generate(channel: "ExplicitOptOutChannel")
-      s_cli.write(ws_client_frame(JSON.generate(command: "subscribe", identifier: id2)))
-      assert_equal({ "identifier" => id2, "type" => "confirm_subscription" }, ws_read_json(s_cli))
-      s_cli.write(ws_client_frame(JSON.generate(command: "message", identifier: id2, data: JSON.generate(action: "check"))))
-      reply2 = ws_read_json(s_cli, timeout: 5.0)
-      $stderr.puts "[ractor-diag] reply2=#{reply2.inspect}"
-      assert_equal true, reply2["message"]["is_main_ractor"]
+    # Channel with `ractor_safe! false` stays on Ractor.main
+    id2 = JSON.generate(channel: "ExplicitOptOutChannel")
+    s_cli.write(ws_client_frame(JSON.generate(command: "subscribe", identifier: id2)))
+    assert_equal({ "identifier" => id2, "type" => "confirm_subscription" }, ws_read_json(s_cli))
+    s_cli.write(ws_client_frame(JSON.generate(command: "message", identifier: id2, data: JSON.generate(action: "check"))))
+    assert_equal true, ws_read_json(s_cli, timeout: 5.0)["message"]["is_main_ractor"]
 
-      s_cli.close
-    ensure
-      $stderr.puts "[ractor-diag] stopping eng"
-      eng&.stop
-      $stderr.puts "[ractor-diag] eng stopped"
-    end
+    s_cli.close
+  ensure
+    eng&.stop
   end
 end
