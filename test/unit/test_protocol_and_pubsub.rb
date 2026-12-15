@@ -78,9 +78,9 @@ class TestProtocolAndPubsub < Minitest::Test
     status, _headers, _body = @engine.handle_rack_upgrade(env, connection_class: TestConnection)
     assert_equal(-1, status)
 
-    # Read HTTP 101 response
+    # Read HTTP 101 response without over-reading into the following WebSocket welcome frame
     http_resp = +""
-    http_resp << s_cli.readpartial(1024) until http_resp.include?("\r\n\r\n")
+    http_resp << s_cli.readpartial(1) until http_resp.end_with?("\r\n\r\n")
     assert_includes http_resp, "HTTP/1.1 101 Switching Protocols"
     assert_includes http_resp, "Sec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo="
     assert_includes http_resp, "Sec-WebSocket-Protocol: actioncable-v1-json"
