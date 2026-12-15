@@ -73,6 +73,7 @@ module Coax
           @adapter.unsubscribe(stream, cb) rescue nil
         end
         @upstream_callbacks.clear
+        @stream_shard_counts.clear
       end
     end
   end

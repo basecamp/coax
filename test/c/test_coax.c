@@ -263,12 +263,218 @@ static void test_reactor_end_to_end(void) {
 #endif
 }
 
+static void test_pubsub_max_subs_failure_cleanup(void) {
+    coax_conn_pool_t pool;
+    coax_pubsub_t ps;
+    assert(coax_conn_pool_init(&pool, 65536, 65536) == 0);
+    assert(coax_pubsub_init(&ps) == 0);
+    ps.max_subs_per_conn = 2;
+
+    coax_conn_t *c = coax_conn_alloc(&pool, COAX_INVALID_SOCK);
+    assert(c != NULL);
+
+    bool act = false;
+    assert(coax_pubsub_subscribe(&ps, c, "s1", 2, "id1", 3, &act) == true && act == true);
+    assert(coax_pubsub_subscribe(&ps, c, "s2", 2, "id2", 3, &act) == true && act == true);
+    /* 3rd subscription hits max_subs_per_conn: must fail cleanly without leaking stream or ident */
+    assert(coax_pubsub_subscribe(&ps, c, "s3", 2, "id3", 3, &act) == false);
+    assert(ps.stream_count == 2);
+    assert(ps.ident_count == 2);
+    assert(ps.total_subscriptions == 2);
+
+    coax_pubsub_unsubscribe_conn(&ps, c, NULL, NULL);
+    coax_conn_free(&pool, c);
+    assert(ps.stream_count == 0);
+    assert(ps.ident_count == 0);
+
+    coax_pubsub_destroy(&ps);
+    coax_conn_pool_destroy(&pool);
+    printf("  [PASS] test_pubsub_max_subs_failure_cleanup\n");
+}
+
+static void test_conn_sub_cap_no_uint16_overflow(void) {
+    coax_conn_pool_t pool;
+    assert(coax_conn_pool_init(&pool, 65536, 65536) == 0);
+    coax_conn_t *c = coax_conn_alloc(&pool, COAX_INVALID_SOCK);
+    assert(c != NULL);
+
+    for (uint32_t i = 1; i <= 33000; i++) {
+        assert(coax_conn_add_sub(c, i, 1, 40000));
+    }
+    assert(c->sub_count == 33000);
+    assert(c->sub_cap == 65535);
+
+    coax_conn_free(&pool, c);
+    coax_conn_pool_destroy(&pool);
+    printf("  [PASS] test_conn_sub_cap_no_uint16_overflow\n");
+}
+
+static void test_broadcast_slow_consumer_and_epipe_no_uaf(void) {
+#ifndef _WIN32
+    coax_reactor_config_t cfg = {
+        .io_threads = 1,
+        .max_write_queue_bytes = 2048,
+        .max_frame_size = 65536,
+        .heartbeat_interval_ms = 60000
+    };
+    coax_reactor_t *r = coax_reactor_create(&cfg);
+    assert(r != NULL);
+    assert(coax_reactor_start(r) == 0);
+
+    /* 2 broken-pipe peers, 2 slow (unread) peers, 2 healthy readers — all on same stream & ident */
+    int sv[6][2];
+    uint64_t cids[6];
+    const char *stream = "busy_room";
+    const char *ident = "{\"channel\":\"RoomChannel\",\"id\":1}";
+
+    for (int i = 0; i < 6; i++) {
+        assert(socketpair(AF_UNIX, SOCK_STREAM, 0, sv[i]) == 0);
+        if (i < 4) {
+            int sndbuf = 4096;
+            setsockopt(sv[i][0], SOL_SOCKET, SO_SNDBUF, &sndbuf, sizeof(sndbuf));
+            setsockopt(sv[i][1], SOL_SOCKET, SO_RCVBUF, &sndbuf, sizeof(sndbuf));
+        } else {
+            int bigbuf = 262144;
+            setsockopt(sv[i][0], SOL_SOCKET, SO_SNDBUF, &bigbuf, sizeof(bigbuf));
+            setsockopt(sv[i][1], SOL_SOCKET, SO_RCVBUF, &bigbuf, sizeof(bigbuf));
+        }
+        cids[i] = coax_reactor_add_conn(r, sv[i][0], NULL);
+        assert(cids[i] > 0);
+        assert(coax_reactor_subscribe(r, cids[i], stream, strlen(stream), ident, strlen(ident)));
+        /* Also subscribe under a 2nd ident on the SAME stream to test multi-group safety */
+        assert(coax_reactor_subscribe(r, cids[i], stream, strlen(stream), "{\"channel\":\"Extra\"}", 19));
+    }
+
+    /* Drain STREAM_ACTIVATED */
+    coax_event_t evt;
+    assert(coax_reactor_pop_event(r, &evt, 1000));
+    coax_event_free_data(&evt);
+
+    /* Close peers 0 and 1 so writes hit EPIPE mid-broadcast */
+    close(sv[0][1]);
+    close(sv[1][1]);
+
+    /* Blast 60 x 1.5 KiB broadcasts; peers 2 & 3 never read (hit slow-consumer cap); peers 4 & 5 drain */
+    char payload[1536];
+    payload[0] = '"';
+    memset(payload + 1, 'x', sizeof(payload) - 2);
+    payload[sizeof(payload) - 1] = '"';
+
+    coax_sock_set_nonblock(sv[4][1]);
+    coax_sock_set_nonblock(sv[5][1]);
+    uint8_t drain_buf[8192];
+    size_t healthy_bytes = 0;
+
+    for (int b = 0; b < 60; b++) {
+        assert(coax_reactor_broadcast(r, stream, strlen(stream), payload, sizeof(payload)));
+        for (int k = 0; k < 2; k++) {
+            ssize_t nr;
+            while ((nr = recv(sv[4 + k][1], drain_buf, sizeof(drain_buf), 0)) > 0) {
+                healthy_bytes += (size_t)nr;
+            }
+        }
+    }
+
+    /* Wait for slow consumers + broken pipes to be evicted and healthy peers to finish receiving */
+    int closes = 0;
+    for (int t = 0; t < 200; t++) {
+        for (int k = 0; k < 2; k++) {
+            ssize_t nr;
+            while ((nr = recv(sv[4 + k][1], drain_buf, sizeof(drain_buf), 0)) > 0) {
+                healthy_bytes += (size_t)nr;
+            }
+        }
+        while (coax_reactor_pop_event(r, &evt, 5)) {
+            if (evt.type == COAX_EVT_CLOSE) closes++;
+            coax_event_free_data(&evt);
+        }
+        if (closes >= 4) break;
+    }
+
+    coax_stats_t st;
+    coax_reactor_get_stats(r, &st);
+    assert(closes >= 4);
+    assert(st.slow_consumer_drops > 0);
+    assert(healthy_bytes > 60 * 1500);
+
+    close(sv[2][1]);
+    close(sv[3][1]);
+    close(sv[4][1]);
+    close(sv[5][1]);
+    coax_reactor_stop(r);
+    coax_reactor_destroy(r);
+    printf("  [PASS] test_broadcast_slow_consumer_and_epipe_no_uaf\n");
+#endif
+}
+
+typedef struct {
+    coax_reactor_t *r;
+    int tid;
+} churn_arg_t;
+
+static void *churn_worker(void *arg) {
+#ifndef _WIN32
+    churn_arg_t *a = (churn_arg_t *)arg;
+    for (int i = 0; i < 20; i++) {
+        int sv[2];
+        if (socketpair(AF_UNIX, SOCK_STREAM, 0, sv) != 0) continue;
+        uint64_t cid = coax_reactor_add_conn(a->r, sv[0], NULL);
+        if (cid > 0) {
+            coax_reactor_subscribe(a->r, cid, "churn", 5, "{\"c\":1}", 7);
+            coax_reactor_broadcast(a->r, "churn", 5, "{\"n\":1}", 7);
+            coax_stats_t st;
+            coax_reactor_get_stats(a->r, &st);
+            coax_reactor_close_conn(a->r, cid, 1000, NULL, 0);
+        } else {
+            close(sv[0]);
+        }
+        close(sv[1]);
+    }
+#else
+    (void)arg;
+#endif
+    return NULL;
+}
+
+static void test_multishard_concurrent_churn_and_shutdown(void) {
+#ifndef _WIN32
+    coax_reactor_config_t cfg = {
+        .io_threads = 4,
+        .max_write_queue_bytes = 65536,
+        .max_frame_size = 65536,
+        .heartbeat_interval_ms = 60000
+    };
+    coax_reactor_t *r = coax_reactor_create(&cfg);
+    assert(r != NULL);
+    assert(coax_reactor_start(r) == 0);
+
+    coax_thread_t threads[4];
+    churn_arg_t args[4];
+    for (int i = 0; i < 4; i++) {
+        args[i].r = r;
+        args[i].tid = i;
+        assert(coax_thread_create(&threads[i], churn_worker, &args[i]) == 0);
+    }
+    for (int i = 0; i < 4; i++) {
+        coax_thread_join(threads[i]);
+    }
+
+    coax_reactor_stop(r);
+    coax_reactor_destroy(r);
+    printf("  [PASS] test_multishard_concurrent_churn_and_shutdown\n");
+#endif
+}
+
 int main(void) {
     printf("Running Coax C11 unit tests...\n");
     test_ws_accept_key();
     test_ws_fragmented_and_interleaved_ping();
     test_pubsub_zero_copy_fanout();
     test_reactor_end_to_end();
+    test_pubsub_max_subs_failure_cleanup();
+    test_conn_sub_cap_no_uint16_overflow();
+    test_broadcast_slow_consumer_and_epipe_no_uaf();
+    test_multishard_concurrent_churn_and_shutdown();
     printf("All C11 tests passed!\n");
     return 0;
 }

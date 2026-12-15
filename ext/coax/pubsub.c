@@ -308,6 +308,7 @@ bool coax_pubsub_subscribe(coax_pubsub_t *ps, coax_conn_t *c,
     coax_ident_group_t *g = s->groups;
     while (g && g->ident_id != ie->id) g = g->next;
 
+    bool group_created = false;
     if (g) {
         for (uint32_t i = 0; i < g->count; i++) {
             if (g->conns[i] == cid) {
@@ -325,13 +326,20 @@ bool coax_pubsub_subscribe(coax_pubsub_t *ps, coax_conn_t *c,
         g->ident_id = ie->id;
         g->next = s->groups;
         s->groups = g;
+        group_created = true;
     }
 
     if (g->count == g->cap) {
         uint32_t new_cap = g->cap ? g->cap * 2 : 8;
         uint64_t *nc = (uint64_t *)realloc(g->conns, (size_t)new_cap * sizeof(uint64_t));
         if (!nc) {
+            if (group_created) {
+                s->groups = g->next;
+                free(g->conns);
+                free(g);
+            }
             ident_release(ps, ie->id);
+            if (created) stream_remove_if_empty(ps, s, NULL, NULL);
             return false;
         }
         g->conns = nc;
@@ -339,7 +347,13 @@ bool coax_pubsub_subscribe(coax_pubsub_t *ps, coax_conn_t *c,
     }
 
     if (!coax_conn_add_sub(c, s->id, ie->id, ps->max_subs_per_conn)) {
+        if (group_created) {
+            s->groups = g->next;
+            free(g->conns);
+            free(g);
+        }
         ident_release(ps, ie->id);
+        if (created) stream_remove_if_empty(ps, s, NULL, NULL);
         return false;
     }
 

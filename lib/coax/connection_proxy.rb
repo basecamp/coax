@@ -62,6 +62,7 @@ module Coax
       @env_stripped = false
       @beat_connection = nil
       @state_mutex = state_mutex || Mutex.new
+      @connect_in_flight = false
       @connected = false
       @closed = false
       @max_pre_auth_messages = max_pre_auth_messages.to_i > 0 ? max_pre_auth_messages.to_i : MAX_PRE_AUTH_BUFFER
@@ -70,6 +71,115 @@ module Coax
 
     def connected?
       @state_mutex.synchronize { @connected }
+    end
+
+    # Returns false if connection was already closed before connect started.
+    def begin_connect!
+      @state_mutex.synchronize do
+        return false if @closed
+        @connect_in_flight = true
+        true
+      end
+    end
+
+    # Completes connect phase atomically against concurrent handle_close.
+    # Returns:
+    #   [:ok, buffered_messages]    — connection is open and authenticated
+    #   [:closed_after_connect, []] — closed while connect was in flight (run deferred disconnect)
+    #   [:rejected, []]             — connect rejected
+    def finish_connect!(rejected:)
+      @state_mutex.synchronize do
+        @connect_in_flight = false
+        if rejected
+          @pre_auth_buffer = nil
+          return [:rejected, []]
+        end
+        if @closed
+          @pre_auth_buffer = nil
+          return [:closed_after_connect, []]
+        end
+        @connected = true
+        buf = @pre_auth_buffer
+        @pre_auth_buffer = nil
+        [:ok, buf || []]
+      end
+    end
+
+    # Atomically marks closed and returns whether teardown should invoke disconnect now.
+    def mark_closed_for_teardown!
+      @state_mutex.synchronize do
+        was_connected = @connected && !@closed
+        @closed = true
+        @pre_auth_buffer = nil
+        @beat_connection = nil
+        was_connected
+      end
+    end
+
+    # Synchronized channel registry helpers (guards against concurrent worker threads on same conn)
+    def subscription_limit_reached?(identifier_str, limit)
+      @state_mutex.synchronize do
+        already = @hibernated_identifiers.key?(identifier_str) || @pinned_channels.key?(identifier_str)
+        !already && (@hibernated_identifiers.size + @pinned_channels.size) >= limit
+      end
+    end
+
+    def register_channel!(identifier_str, hibernatable:, channel_class:, channel:)
+      @state_mutex.synchronize do
+        return :closed if @closed
+        if hibernatable
+          @hibernated_identifiers[identifier_str] = channel_class
+          @pinned_channels.delete(identifier_str)
+          :hibernated
+        else
+          @pinned_channels[identifier_str] = channel
+          @hibernated_identifiers.delete(identifier_str)
+          :pinned
+        end
+      end
+    end
+
+    def unregister_channel!(identifier_str)
+      @state_mutex.synchronize do
+        if (pinned = @pinned_channels.delete(identifier_str))
+          [:pinned, pinned]
+        elsif (klass = @hibernated_identifiers.delete(identifier_str))
+          [:hibernated, klass]
+        else
+          [:none, nil]
+        end
+      end
+    end
+
+    def lookup_channel(identifier_str)
+      @state_mutex.synchronize do
+        if (pinned = @pinned_channels[identifier_str])
+          [:pinned, pinned]
+        elsif (klass = @hibernated_identifiers[identifier_str])
+          [:hibernated, klass]
+        else
+          [:none, nil]
+        end
+      end
+    end
+
+    def promote_to_pinned!(identifier_str, channel)
+      @state_mutex.synchronize do
+        return false if @closed
+        @hibernated_identifiers.delete(identifier_str)
+        @pinned_channels[identifier_str] = channel
+        true
+      end
+    end
+
+    def drain_channels!
+      @state_mutex.synchronize do
+        pinned = @pinned_channels.values
+        hib = @hibernated_identifiers.dup
+        @pinned_channels.clear
+        @hibernated_identifiers.clear
+        [pinned, hib]
+      end
     end
 
     # Buffer frames that arrive before Connection#connect finishes authorization.
@@ -125,7 +235,7 @@ module Coax
     end
 
     def transmit(cable_message)
-      return if @closed
+      return if closed?
       json = cable_message.is_a?(String) ? cable_message : JSON.generate(cable_message)
       @engine.send_text(@conn_id, json)
     end
@@ -157,7 +267,7 @@ module Coax
     end
 
     def all_channels_hibernated?
-      @pinned_channels.empty?
+      @state_mutex.synchronize { @pinned_channels.empty? }
     end
 
     # Build a live Ruby connection object (e.g. ApplicationCable::Connection) for

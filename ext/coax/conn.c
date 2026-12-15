@@ -233,7 +233,9 @@ bool coax_conn_add_sub(coax_conn_t *c, uint32_t stream_id, uint32_t ident_id, ui
     if (limit > 65535U) limit = 65535U;
     if (c->sub_count >= limit) return false;
     if (c->sub_count == c->sub_cap) {
-        uint16_t new_cap = c->sub_cap ? (uint16_t)(c->sub_cap * 2) : 4;
+        uint32_t next_cap = c->sub_cap ? (uint32_t)c->sub_cap * 2U : 4U;
+        if (next_cap > 65535U) next_cap = 65535U;
+        uint16_t new_cap = (uint16_t)next_cap;
         coax_conn_sub_t *ns = (coax_conn_sub_t *)realloc(c->subs, (size_t)new_cap * sizeof(coax_conn_sub_t));
         if (!ns) return false;
         c->subs = ns;

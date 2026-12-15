@@ -52,7 +52,7 @@ task :clean do
     rm_f %w[Makefile mkmf.log coax_ext.so coax_ext.bundle coax_ext.dll]
   end
   rm_f Dir.glob("lib/coax/coax_ext.{so,bundle,dll}")
-  rm_f %w[test/c/test_coax test/c/test_coax.exe test/c/test_coax_poll test/c/fuzz_ws test/c/fuzz_ws.exe]
+  rm_f %w[test/c/test_coax test/c/test_coax.exe test/c/test_coax_poll test/c/test_coax_tsan test/c/fuzz_ws test/c/fuzz_ws.exe]
 end
 
 desc "Run C11 extension unit tests (native backend, ASan + UBSan)"
@@ -82,6 +82,23 @@ task :test_c_poll do
   sh "./test/c/test_coax_poll"
 end
 
+desc "Run C11 extension unit tests under ThreadSanitizer (data race detection)"
+task :test_c_tsan do
+  next if coax_windows?
+  cc = ENV["CC"] || "cc"
+  backend =
+    if coax_host_os =~ /linux/
+      "ext/coax/reactor_epoll.c"
+    elsif coax_host_os =~ /darwin|freebsd|openbsd|netbsd|dragonfly/
+      "ext/coax/reactor_kqueue.c"
+    else
+      "ext/coax/reactor_poll.c"
+    end
+  srcs = (coax_c_sources(backend) + ["test/c/test_coax.c"]).join(" ")
+  sh "#{cc} -std=c11 -O1 -g -Wall -Wextra -Werror -Iext/coax -fsanitize=thread -pthread #{srcs} -o test/c/test_coax_tsan"
+  sh "./test/c/test_coax_tsan"
+end
+
 desc "Run WebSocket parser fuzzer (200,000 mutated inputs under ASan + UBSan)"
 task :test_fuzz do
   cc = ENV["CC"] || "cc"
@@ -96,7 +113,7 @@ Rake::TestTask.new(:test_ruby) do |t|
   t.test_files = FileList["test/unit/test_*.rb", "test/integration/test_*.rb"]
 end
 
-desc "Run all C11 extension, portable poll, fuzzer, Ruby unit, Rails integration, and JS E2E tests"
-task test: [:compile, :test_c, :test_c_poll, :test_fuzz, :test_ruby]
+desc "Run all C11 extension, portable poll, TSan, fuzzer, Ruby unit, Rails integration, and JS E2E tests"
+task test: [:compile, :test_c, :test_c_poll, :test_c_tsan, :test_fuzz, :test_ruby]
 
 task default: :test

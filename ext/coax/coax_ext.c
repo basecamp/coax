@@ -140,23 +140,26 @@ static VALUE rb_reactor_add_fd(int argc, VALUE *argv, VALUE self) {
     coax_reactor_t *r = get_reactor(self);
 
     int raw_fd = NUM2INT(vfd);
+    coax_buf_t *init_buf = NULL;
+    if (!NIL_P(vinit)) {
+        StringValue(vinit);
+        init_buf = coax_buf_from_bytes(RSTRING_PTR(vinit), (uint32_t)RSTRING_LEN(vinit));
+    }
+
     coax_sock_t fd;
 #ifdef _WIN32
     fd = (coax_sock_t)_get_osfhandle(raw_fd);
 #else
     if (RTEST(vdup)) {
         fd = dup(raw_fd);
-        if (fd < 0) rb_sys_fail("dup");
+        if (fd < 0) {
+            coax_buf_unref(init_buf);
+            rb_sys_fail("dup");
+        }
     } else {
         fd = raw_fd;
     }
 #endif
-
-    coax_buf_t *init_buf = NULL;
-    if (!NIL_P(vinit)) {
-        StringValue(vinit);
-        init_buf = coax_buf_from_bytes(RSTRING_PTR(vinit), (uint32_t)RSTRING_LEN(vinit));
-    }
 
     add_conn_arg_t arg = { .r = r, .fd = fd, .initial_buf = init_buf, .conn_id = 0 };
     rb_thread_call_without_gvl(add_conn_nogvl, &arg, RUBY_UBF_IO, NULL);

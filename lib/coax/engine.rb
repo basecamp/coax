@@ -337,6 +337,7 @@ module Coax
 
     def handle_connect(record, server)
       return unless wait_for_token(:connect)
+      return unless record.begin_connect!
 
       rejected = true
       conn_obj = record.materialize_connection(server: server)
@@ -354,28 +355,36 @@ module Coax
         end
       end
 
-      if rejected
+      unless rejected
+        record.capture_identifiers_from!(conn_obj)
+        # Tier 1: Strip Rack env / Request / Cookies immediately after connect!
+        record.strip_env! if @config.strip_env
+      end
+
+      status, buffered = record.finish_connect!(rejected: rejected)
+
+      case status
+      when :rejected
         record.close(reason: "unauthorized", reconnect: false)
         return
+      when :closed_after_connect
+        if overrides_disconnect?(record.connection_class)
+          conn_obj.disconnect rescue nil
+        end
+        return
+      when :ok
+        # Retain connection object (with stripped env) if subclass overrides `beat`
+        # (e.g. Campfire's periodic session-revocation check).
+        if overrides_beat?(record.connection_class)
+          record.beat_connection = conn_obj unless record.closed?
+        end
+
+        # Send bog-standard ActionCable welcome frame
+        record.transmit(type: "welcome")
+
+        # Replay any frames pipelined after HTTP 101
+        buffered.each { |raw_json| process_authenticated_message(record, raw_json) }
       end
-
-      record.capture_identifiers_from!(conn_obj)
-
-      # Retain connection object (with stripped env) if subclass overrides `beat`
-      # (e.g. Campfire's periodic session-revocation check).
-      if overrides_beat?(record.connection_class)
-        record.beat_connection = conn_obj
-      end
-
-      # Tier 1: Strip Rack env / Request / Cookies immediately after connect!
-      record.strip_env! if @config.strip_env
-
-      # Send bog-standard ActionCable welcome frame
-      record.transmit(type: "welcome")
-
-      # Open the auth gate and replay any frames pipelined after HTTP 101
-      buffered = record.mark_connected!
-      buffered.each { |raw_json| process_authenticated_message(record, raw_json) }
     ensure
       @reactor.handshake_done
     end
@@ -415,17 +424,17 @@ module Coax
           @pinned_count += 1 if mode == :pinned
         end
       when "unsubscribe"
-        was_hib = record.hibernated_identifiers.key?(identifier)
-        was_pin = record.pinned_channels.key?(identifier)
-        @channel_runtime.unsubscribe(record, identifier, server: record.server)
+        removed_kind = @channel_runtime.unsubscribe(record, identifier, server: record.server)
         @conn_mutex.synchronize do
-          @hibernated_count -= 1 if was_hib && @hibernated_count > 0
-          @pinned_count -= 1 if was_pin && @pinned_count > 0
+          @hibernated_count -= 1 if removed_kind == :hibernated && @hibernated_count > 0
+          @pinned_count -= 1 if removed_kind == :pinned && @pinned_count > 0
         end
       when "message"
         data = msg["data"]
         return unless data.is_a?(String)
-        if @ractor_pool && (klass = record.hibernated_identifiers[identifier])
+        kind, target = record.lookup_channel(identifier)
+        if @ractor_pool && kind == :hibernated
+          klass = target
           pref = klass.respond_to?(:coax_ractor_safe?) ? klass.coax_ractor_safe? : nil
           use_ractor = pref.nil? ? @config.ractor_default_channels : (pref == true)
           if use_ractor
@@ -449,21 +458,18 @@ module Coax
       record = @conn_mutex.synchronize { @connections.delete(conn_id) }
       return unless record
 
-      hib_n = record.hibernated_identifiers.size
-      pin_n = record.pinned_channels.size
-      record.mark_closed!
+      should_disconnect = record.mark_closed_for_teardown!
 
       remove_all_pinned_listeners_for_conn(conn_id)
-      @channel_runtime.teardown_connection(record)
+      hib_n, pin_n = @channel_runtime.teardown_connection(record)
 
       @conn_mutex.synchronize do
         @hibernated_count = [@hibernated_count - hib_n, 0].max
         @pinned_count = [@pinned_count - pin_n, 0].max
       end
 
-      # Only materialize Ruby Connection if disconnect is overridden
-      klass = record.connection_class
-      if overrides_disconnect?(klass)
+      # Only materialize Ruby Connection if connect completed and disconnect is overridden
+      if should_disconnect && overrides_disconnect?(record.connection_class)
         conn_obj = record.materialize_connection
         conn_obj.disconnect rescue nil
       end
@@ -491,12 +497,12 @@ module Coax
         sleep interval
         break unless @running
 
-        beat_records = @conn_mutex.synchronize do
-          @connections.values.select { |r| r.beat_connection && !r.closed? }
+        beat_conns = @conn_mutex.synchronize do
+          @connections.values.filter_map { |r| r.closed? ? nil : r.beat_connection }
         end
-        beat_records.each do |rec|
+        beat_conns.each do |conn|
           begin
-            rec.beat_connection.beat
+            conn.beat
           rescue StandardError
             nil
           end
@@ -505,29 +511,49 @@ module Coax
     end
 
     def remove_pinned_listener(conn_id, stream, identifier)
+      deactivated = false
       @pinned_mutex.synchronize do
-        list = @pinned_listeners[stream]
-        list.reject! { |e| e[:conn_id] == conn_id && e[:ident] == identifier }
-        @pinned_listeners.delete(stream) if list.empty?
+        list = @pinned_listeners.fetch(stream, nil)
+        if list
+          list.reject! { |e| e[:conn_id] == conn_id && e[:ident] == identifier }
+          if list.empty?
+            @pinned_listeners.delete(stream)
+            deactivated = true
+          end
+        end
+        @has_pinned_listeners = !@pinned_listeners.empty?
       end
+      @adapter_bridge.on_stream_deactivated(stream) if deactivated
     end
 
     def remove_pinned_listeners_for_ident(conn_id, identifier)
+      deactivated_streams = []
       @pinned_mutex.synchronize do
         @pinned_listeners.each do |stream, list|
           list.reject! { |e| e[:conn_id] == conn_id && e[:ident] == identifier }
-          @pinned_listeners.delete(stream) if list.empty?
+          if list.empty?
+            deactivated_streams << stream
+          end
         end
+        deactivated_streams.each { |s| @pinned_listeners.delete(s) }
+        @has_pinned_listeners = !@pinned_listeners.empty?
       end
+      deactivated_streams.each { |s| @adapter_bridge.on_stream_deactivated(s) }
     end
 
     def remove_all_pinned_listeners_for_conn(conn_id)
+      deactivated_streams = []
       @pinned_mutex.synchronize do
         @pinned_listeners.each do |stream, list|
           list.reject! { |e| e[:conn_id] == conn_id }
-          @pinned_listeners.delete(stream) if list.empty?
+          if list.empty?
+            deactivated_streams << stream
+          end
         end
+        deactivated_streams.each { |s| @pinned_listeners.delete(s) }
+        @has_pinned_listeners = !@pinned_listeners.empty?
       end
+      deactivated_streams.each { |s| @adapter_bridge.on_stream_deactivated(s) }
     end
 
     def allow_request_origin?(env, server)

@@ -50,6 +50,7 @@ typedef struct coax_shard {
     coax_poller_t *poller;
     coax_wakeup_t wakeup;
     coax_thread_t thread;
+    bool thread_started;
     bool running;
 
     /* Owned exclusively by this shard's I/O thread (zero cross-shard contention!) */
@@ -73,7 +74,7 @@ struct coax_reactor {
     coax_shard_t *shards;
     uint32_t shard_count;
     coax_atomic_u32_t next_shard;
-    bool started;
+    coax_atomic_u32_t started;
 
     /* Stampede guard (shared across shards) */
     coax_mutex_t stampede_mu;
@@ -227,11 +228,57 @@ static const coax_ws_callbacks_t g_ws_cbs = {
 
 /* ---- Broadcast delivery callback ---- */
 
+typedef struct {
+    uint64_t conn_id;
+    uint16_t code;
+} deferred_close_t;
+
+typedef struct {
+    coax_shard_t *s;
+    deferred_close_t stack_buf[64];
+    deferred_close_t *items;
+    uint32_t count;
+    uint32_t cap;
+} broadcast_ctx_t;
+
+static void broadcast_defer_close(broadcast_ctx_t *bc, uint64_t conn_id, uint16_t code) {
+    if (bc->count == bc->cap) {
+        uint32_t new_cap = bc->cap * 2;
+        deferred_close_t *ni;
+        if (bc->items == bc->stack_buf) {
+            ni = (deferred_close_t *)malloc((size_t)new_cap * sizeof(deferred_close_t));
+            if (!ni) return;
+            memcpy(ni, bc->stack_buf, (size_t)bc->count * sizeof(deferred_close_t));
+        } else {
+            ni = (deferred_close_t *)realloc(bc->items, (size_t)new_cap * sizeof(deferred_close_t));
+            if (!ni) return;
+        }
+        bc->items = ni;
+        bc->cap = new_cap;
+    }
+    bc->items[bc->count].conn_id = conn_id;
+    bc->items[bc->count].code = code;
+    bc->count++;
+}
+
 static void deliver_frame_cb(uint64_t conn_id, coax_buf_t *frame, void *ctx) {
-    coax_shard_t *s = (coax_shard_t *)ctx;
+    broadcast_ctx_t *bc = (broadcast_ctx_t *)ctx;
+    coax_shard_t *s = bc->s;
     coax_conn_t *c = coax_conn_get(&s->pool, conn_id);
     if (!c || c->state != COAX_CONN_STATE_OPEN) return;
-    shard_send_and_flush(s, c, frame);
+
+    int res = coax_conn_send_fast(&s->pool, c, frame);
+    if (res == 0) {
+        if (c->want_write) shard_update_poll_mask(s, c);
+        return;
+    }
+    if (res == 1) {
+        shard_update_poll_mask(s, c);
+        return;
+    }
+    /* Defer teardown until coax_pubsub_broadcast finishes iterating stream groups. */
+    c->state = COAX_CONN_STATE_CLOSING;
+    broadcast_defer_close(bc, coax_conn_id_with_shard(s->idx, c), (res == -2) ? 1008 : 1006);
 }
 
 /* ---- Heartbeat & Staggered Drain ---- */
@@ -463,10 +510,22 @@ static void shard_process_commands(coax_shard_t *s) {
         }
         case CMD_BROADCAST: {
             if (cmd->buf && cmd->buf2) {
+                broadcast_ctx_t bc;
+                bc.s = s;
+                bc.items = bc.stack_buf;
+                bc.count = 0;
+                bc.cap = 64;
                 coax_pubsub_broadcast(&s->pubsub,
                                       (const char *)cmd->buf->data, cmd->buf->len,
                                       (const char *)cmd->buf2->data, cmd->buf2->len,
-                                      deliver_frame_cb, s);
+                                      deliver_frame_cb, &bc);
+                for (uint32_t i = 0; i < bc.count; i++) {
+                    coax_conn_t *dc = coax_conn_get(&s->pool, bc.items[i].conn_id);
+                    if (dc && dc->state != COAX_CONN_STATE_FREE) {
+                        shard_teardown_conn(s, dc, bc.items[i].code);
+                    }
+                }
+                if (bc.items != bc.stack_buf) free(bc.items);
             }
             coax_buf_unref(cmd->buf);
             coax_buf_unref(cmd->buf2);
@@ -481,6 +540,34 @@ static void shard_process_commands(coax_shard_t *s) {
             break;
         }
         }
+        free(cmd);
+    }
+}
+
+static void shard_abort_pending_commands(coax_shard_t *s) {
+    coax_mutex_lock(&s->cmd_mu);
+    coax_cmd_t *head = s->cmd_head;
+    s->cmd_head = NULL;
+    s->cmd_tail = NULL;
+    coax_mutex_unlock(&s->cmd_mu);
+
+    while (head) {
+        coax_cmd_t *cmd = head;
+        head = cmd->next;
+        if (cmd->type == CMD_ADD_CONN) {
+            if (cmd->fd != COAX_INVALID_SOCK) coax_sock_close(cmd->fd);
+            if (cmd->sync_mu && cmd->sync_cv && cmd->sync_done && cmd->out_conn_id) {
+                coax_mutex_lock(cmd->sync_mu);
+                *cmd->out_conn_id = 0;
+                *cmd->sync_done = true;
+                coax_cond_signal(cmd->sync_cv);
+                coax_mutex_unlock(cmd->sync_mu);
+            }
+        }
+        coax_buf_unref(cmd->buf);
+        coax_buf_unref(cmd->buf2);
+        free(cmd->str1);
+        free(cmd->str2);
         free(cmd);
     }
 }
@@ -557,10 +644,12 @@ static void *shard_thread_main(void *arg) {
         }
 
         shard_process_commands(s);
+        if (!s->running) break;
         shard_tick_timers(s, coax_monotonic_ms());
         shard_update_stats(s);
     }
 
+    shard_abort_pending_commands(s);
     free(scratch);
     return NULL;
 }
@@ -633,8 +722,11 @@ coax_reactor_t *coax_reactor_create(const coax_reactor_config_t *cfg) {
 }
 
 int coax_reactor_start(coax_reactor_t *r) {
-    if (!r || r->started) return -1;
-    r->started = true;
+    if (!r || coax_atomic_load(&r->started)) return -1;
+    coax_mutex_lock(&r->evt_mu);
+    r->evt_shutdown = false;
+    coax_mutex_unlock(&r->evt_mu);
+    coax_atomic_store(&r->started, 1);
     for (uint32_t i = 0; i < r->shard_count; i++) {
         r->shards[i].running = true;
         if (coax_thread_create(&r->shards[i].thread, shard_thread_main, &r->shards[i]) != 0) {
@@ -642,14 +734,16 @@ int coax_reactor_start(coax_reactor_t *r) {
             coax_reactor_stop(r);
             return -1;
         }
+        r->shards[i].thread_started = true;
     }
     return 0;
 }
 
 void coax_reactor_stop(coax_reactor_t *r) {
-    if (!r || !r->started) return;
+    if (!r || !coax_atomic_load(&r->started)) return;
+    coax_atomic_store(&r->started, 0);
     for (uint32_t i = 0; i < r->shard_count; i++) {
-        if (!r->shards[i].running) continue;
+        if (!r->shards[i].thread_started) continue;
         coax_cmd_t *cmd = (coax_cmd_t *)calloc(1, sizeof(*cmd));
         if (cmd) {
             cmd->type = CMD_STOP;
@@ -657,10 +751,12 @@ void coax_reactor_stop(coax_reactor_t *r) {
         }
     }
     for (uint32_t i = 0; i < r->shard_count; i++) {
+        if (!r->shards[i].thread_started) continue;
         coax_thread_join(r->shards[i].thread);
+        r->shards[i].thread_started = false;
         r->shards[i].running = false;
+        shard_abort_pending_commands(&r->shards[i]);
     }
-    r->started = false;
 
     coax_mutex_lock(&r->evt_mu);
     r->evt_shutdown = true;
@@ -670,7 +766,7 @@ void coax_reactor_stop(coax_reactor_t *r) {
 
 void coax_reactor_destroy(coax_reactor_t *r) {
     if (!r) return;
-    if (r->started) coax_reactor_stop(r);
+    if (coax_atomic_load(&r->started)) coax_reactor_stop(r);
 
     if (r->shards) {
         for (uint32_t i = 0; i < r->shard_count; i++) {
@@ -737,7 +833,7 @@ bool coax_reactor_take_subscribe_token(coax_reactor_t *r) {
 }
 
 uint64_t coax_reactor_add_conn(coax_reactor_t *r, coax_sock_t fd, coax_buf_t *initial_buf) {
-    if (!r || !r->started) return 0;
+    if (!r || !coax_atomic_load(&r->started)) return 0;
     uint32_t si = coax_atomic_inc(&r->next_shard) % r->shard_count;
     coax_shard_t *s = &r->shards[si];
 
@@ -773,7 +869,7 @@ uint64_t coax_reactor_add_conn(coax_reactor_t *r, coax_sock_t fd, coax_buf_t *in
 }
 
 bool coax_reactor_send_text(coax_reactor_t *r, uint64_t conn_id, const char *data, uint32_t len) {
-    if (!r || !r->started || conn_id == 0) return false;
+    if (!r || !coax_atomic_load(&r->started) || conn_id == 0) return false;
     coax_shard_t *s = shard_for_conn(r, conn_id);
     if (!s) return false;
     coax_buf_t *frame = coax_ws_frame_buf(COAX_WS_OP_TEXT, data, len);
@@ -789,7 +885,7 @@ bool coax_reactor_send_text(coax_reactor_t *r, uint64_t conn_id, const char *dat
 
 bool coax_reactor_close_conn(coax_reactor_t *r, uint64_t conn_id, uint16_t code,
                              const char *reason, uint32_t reason_len) {
-    if (!r || !r->started || conn_id == 0) return false;
+    if (!r || !coax_atomic_load(&r->started) || conn_id == 0) return false;
     coax_shard_t *s = shard_for_conn(r, conn_id);
     if (!s) return false;
     coax_cmd_t *cmd = (coax_cmd_t *)calloc(1, sizeof(*cmd));
@@ -820,7 +916,7 @@ static char *dup_str(const char *s, size_t len) {
 bool coax_reactor_subscribe(coax_reactor_t *r, uint64_t conn_id,
                             const char *stream, size_t stream_len,
                             const char *ident, size_t ident_len) {
-    if (!r || !r->started || conn_id == 0 || !stream || !ident) return false;
+    if (!r || !coax_atomic_load(&r->started) || conn_id == 0 || !stream || !ident) return false;
     coax_shard_t *s = shard_for_conn(r, conn_id);
     if (!s) return false;
     coax_cmd_t *cmd = (coax_cmd_t *)calloc(1, sizeof(*cmd));
@@ -842,7 +938,7 @@ bool coax_reactor_subscribe(coax_reactor_t *r, uint64_t conn_id,
 bool coax_reactor_unsubscribe(coax_reactor_t *r, uint64_t conn_id,
                               const char *stream, size_t stream_len,
                               const char *ident, size_t ident_len) {
-    if (!r || !r->started || conn_id == 0 || !stream || !ident) return false;
+    if (!r || !coax_atomic_load(&r->started) || conn_id == 0 || !stream || !ident) return false;
     coax_shard_t *s = shard_for_conn(r, conn_id);
     if (!s) return false;
     coax_cmd_t *cmd = (coax_cmd_t *)calloc(1, sizeof(*cmd));
@@ -863,7 +959,7 @@ bool coax_reactor_unsubscribe(coax_reactor_t *r, uint64_t conn_id,
 
 bool coax_reactor_unsubscribe_ident(coax_reactor_t *r, uint64_t conn_id,
                                     const char *ident, size_t ident_len) {
-    if (!r || !r->started || conn_id == 0 || !ident) return false;
+    if (!r || !coax_atomic_load(&r->started) || conn_id == 0 || !ident) return false;
     coax_shard_t *s = shard_for_conn(r, conn_id);
     if (!s) return false;
     coax_cmd_t *cmd = (coax_cmd_t *)calloc(1, sizeof(*cmd));
@@ -880,7 +976,7 @@ bool coax_reactor_unsubscribe_ident(coax_reactor_t *r, uint64_t conn_id,
 bool coax_reactor_broadcast(coax_reactor_t *r,
                             const char *stream, size_t stream_len,
                             const char *json_payload, size_t payload_len) {
-    if (!r || !r->started || !stream || !json_payload) return false;
+    if (!r || !coax_atomic_load(&r->started) || !stream || !json_payload) return false;
     coax_buf_t *sbuf = coax_buf_from_bytes(stream, (uint32_t)stream_len);
     coax_buf_t *pbuf = coax_buf_from_bytes(json_payload, (uint32_t)payload_len);
     if (!sbuf || !pbuf) {
@@ -903,7 +999,7 @@ bool coax_reactor_broadcast(coax_reactor_t *r,
 }
 
 void coax_reactor_drain(coax_reactor_t *r, uint32_t duration_ms) {
-    if (!r || !r->started) return;
+    if (!r || !coax_atomic_load(&r->started)) return;
     coax_mutex_lock(&r->stampede_mu);
     coax_stampede_start_drain(&r->stampede, duration_ms, coax_monotonic_ms());
     coax_mutex_unlock(&r->stampede_mu);

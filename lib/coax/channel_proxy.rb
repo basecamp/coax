@@ -37,14 +37,10 @@ module Coax
       return reject_subscription(record, identifier_str) unless params.is_a?(Hash) && params["channel"]
 
       limit = @config.max_subscriptions_per_connection.to_i
-      if limit > 0
-        already_sub = record.hibernated_identifiers.key?(identifier_str) || record.pinned_channels.key?(identifier_str)
-        current_subs = record.hibernated_identifiers.size + record.pinned_channels.size
-        if !already_sub && current_subs >= limit
-          logger = @config.logger
-          logger.warn("[Coax] Subscription limit (#{limit}) reached for connection #{record.conn_id}") if logger && logger.respond_to?(:warn)
-          return reject_subscription(record, identifier_str)
-        end
+      if limit > 0 && record.subscription_limit_reached?(identifier_str, limit)
+        logger = @config.logger
+        logger.warn("[Coax] Subscription limit (#{limit}) reached for connection #{record.conn_id}") if logger && logger.respond_to?(:warn)
+        return reject_subscription(record, identifier_str)
       end
 
       channel_class = resolve_channel_class(params["channel"])
@@ -76,55 +72,61 @@ module Coax
         return :rejected
       end
 
+      # Tier 2: Check if this channel can be hibernated (dehydrated into C!)
+      mode = record.register_channel!(
+        identifier_str,
+        hibernatable: hibernatable?(channel),
+        channel_class: channel_class,
+        channel: channel
+      )
+      if mode == :closed
+        @engine.unsubscribe_identifier(record.conn_id, identifier_str)
+        invoke_unsubscribed(channel)
+        return :closed
+      end
+
       # Send ActionCable confirm_subscription unless already sent
       unless channel.instance_variable_get(:@subscription_confirmation_sent)
         record.transmit(identifier: identifier_str, type: "confirm_subscription")
       end
 
-      # Tier 2: Check if this channel can be hibernated (dehydrated into C!)
-      if hibernatable?(channel)
-        record.hibernated_identifiers[identifier_str] = channel_class
-        record.pinned_channels.delete(identifier_str)
-        :hibernated
-      else
-        record.pinned_channels[identifier_str] = channel
-        record.hibernated_identifiers.delete(identifier_str)
-        :pinned
-      end
+      mode
     end
 
     def unsubscribe(record, identifier_str, server: nil)
       @engine.unsubscribe_identifier(record.conn_id, identifier_str)
 
-      if (pinned = record.pinned_channels.delete(identifier_str))
-        invoke_unsubscribed(pinned)
-      elsif (klass = record.hibernated_identifiers.delete(identifier_str))
+      kind, target = record.unregister_channel!(identifier_str)
+      if kind == :pinned
+        invoke_unsubscribed(target)
+      elsif kind == :hibernated
         # Only rehydrate Ruby Channel if it actually overrides `unsubscribed`!
-        if overrides_unsubscribed?(klass)
+        if overrides_unsubscribed?(target)
           params = parse_identifier(identifier_str) || {}
           conn_obj = record.materialize_connection(server: server)
-          channel = instantiate_channel(klass, conn_obj, identifier_str, params, record.conn_id)
+          channel = instantiate_channel(target, conn_obj, identifier_str, params, record.conn_id)
           invoke_unsubscribed(channel)
         end
       end
+      kind
     end
 
     def perform_message(record, identifier_str, data_str, server: nil)
       data = JSON.parse(data_str)
       return unless data.is_a?(Hash)
 
-      if (pinned = record.pinned_channels[identifier_str])
-        dispatch_action(pinned, data)
-      elsif (klass = record.hibernated_identifiers[identifier_str])
+      kind, target = record.lookup_channel(identifier_str)
+      if kind == :pinned
+        dispatch_action(target, data)
+      elsif kind == :hibernated
         # Transparent lazy rehydration!
         params = parse_identifier(identifier_str) || {}
         conn_obj = record.materialize_connection(server: server)
-        channel = instantiate_channel(klass, conn_obj, identifier_str, params, record.conn_id)
+        channel = instantiate_channel(target, conn_obj, identifier_str, params, record.conn_id)
         dispatch_action(channel, data)
         # If the action introduced custom instance state, promote to pinned; otherwise stay hibernated!
         unless hibernatable?(channel)
-          record.hibernated_identifiers.delete(identifier_str)
-          record.pinned_channels[identifier_str] = channel
+          record.promote_to_pinned!(identifier_str, channel)
         end
       end
     rescue JSON::ParserError
@@ -132,19 +134,18 @@ module Coax
     end
 
     def teardown_connection(record, server: nil)
-      record.pinned_channels.each_value do |ch|
-        invoke_unsubscribed(ch)
-      end
-      record.pinned_channels.clear
+      pinned_list, hib_map = record.drain_channels!
+      pinned_list.each { |ch| invoke_unsubscribed(ch) }
 
-      record.hibernated_identifiers.each do |ident, klass|
+      hib_map.each do |ident, klass|
         next unless overrides_unsubscribed?(klass)
         params = parse_identifier(ident) || {}
         conn_obj = record.materialize_connection(server: server)
         channel = instantiate_channel(klass, conn_obj, ident, params, record.conn_id)
         invoke_unsubscribed(channel)
       end
-      record.hibernated_identifiers.clear
+
+      [hib_map.size, pinned_list.size]
     end
 
     def hibernatable?(channel)
