@@ -196,31 +196,58 @@ namespace :package do
   task all: [:source, :native]
 end
 
-desc "Build and publish source + precompiled platform gems to RubyGems (supports -- --1p-item ITEM or ONEPASSWORD_ITEM, DRY_RUN=1)"
+desc "Build and publish source + precompiled platform gems to RubyGems (supports -- --1p-item ITEM, --1p-account, --1p-vault, --skip-build, --dry-run)"
 task :publish do
   require "open3"
   require "optparse"
 
   onepassword_item = ENV["ONEPASSWORD_ITEM"]
+  onepassword_account = ENV["ONEPASSWORD_ACCOUNT"]
+  onepassword_vault = ENV["ONEPASSWORD_VAULT"]
   dry_run = ENV["DRY_RUN"] == "1"
+  skip_build = ENV["SKIP_BUILD"] == "1"
   skip_tag = ENV["SKIP_TAG"] == "1"
   allow_dirty = ENV["ALLOW_DIRTY"] == "1"
 
   if (sep = ARGV.index("--"))
     extra = ARGV[(sep + 1)..]
     OptionParser.new do |o|
-      o.on("--1p-item ITEM", "1Password item name/ID to fetch RubyGems OTP from via `op`") { |v| onepassword_item = v }
+      o.on("--1p-item ITEM", "1Password item UUID/name or op:// secret reference for RubyGems OTP") { |v| onepassword_item = v }
+      o.on("--1p-account ACCOUNT", "1Password account shorthand/URL") { |v| onepassword_account = v }
+      o.on("--1p-vault VAULT", "1Password vault name/UUID") { |v| onepassword_vault = v }
+      o.on("--skip-build", "Push existing gems in pkg/ without rebuilding") { skip_build = true }
       o.on("--dry-run", "Build gems without pushing or tagging") { dry_run = true }
       o.on("--skip-tag", "Skip creating and pushing git tag") { skip_tag = true }
       o.on("--allow-dirty", "Allow publishing with a dirty git working tree") { allow_dirty = true }
     end.parse!(extra.dup)
-    # Prevent Rake from treating extra args after `--` as task names
     extra.each { |arg| task(arg.to_sym) {} }
+  end
+
+  fetch_otp = lambda do
+    cmd =
+      if onepassword_item.start_with?("op://")
+        ["op", "read", onepassword_item]
+      else
+        c = ["op", "item", "get", onepassword_item, "--otp"]
+        c.push("--vault", onepassword_vault) if onepassword_vault && !onepassword_vault.empty?
+        c
+      end
+    cmd.push("--account", onepassword_account) if onepassword_account && !onepassword_account.empty?
+
+    otp, err, st = Open3.capture3(*cmd)
+    otp = otp.strip
+    abort "Failed to fetch OTP from 1Password (#{onepassword_item.inspect}): #{err.strip}" unless st.success? && !otp.empty?
+    otp
   end
 
   unless allow_dirty
     status = `git status --porcelain`.strip
     abort "Working tree is dirty. Commit or stash changes first (or set ALLOW_DIRTY=1)." unless status.empty?
+  end
+
+  # Fail fast before building all 8 gems if 1Password OTP lookup is misconfigured
+  if !dry_run && onepassword_item && !onepassword_item.empty?
+    fetch_otp.call
   end
 
   version = COAX_GEMSPEC.version.to_s
@@ -233,14 +260,16 @@ task :publish do
       COAX_NATIVE_PLATFORMS
     end
 
-  rm_rf "pkg"
-  Rake::Task["package:all"].invoke
+  unless skip_build
+    rm_rf "pkg"
+    Rake::Task["package:all"].invoke
+  end
 
   expected_gems = ["pkg/coax-#{version}.gem"] + platforms.map { |p| "pkg/coax-#{version}-#{p}.gem" }
   missing = expected_gems.reject { |path| File.exist?(path) }
   abort "Missing expected gem artifacts:\n  #{missing.join("\n  ")}" unless missing.empty?
 
-  puts "\n==> Built #{expected_gems.size} gems for coax #{version}:"
+  puts "\n==> Ready to publish #{expected_gems.size} gems for coax #{version}:"
   expected_gems.each do |path|
     size_kb = (File.size(path) / 1024.0).round(1)
     puts "  #{path} (#{size_kb} KB)"
@@ -253,11 +282,8 @@ task :publish do
 
   expected_gems.each do |path|
     if onepassword_item && !onepassword_item.empty?
-      otp, err, st = Open3.capture3("op", "item", "get", onepassword_item, "--otp")
-      otp = otp.strip
-      abort "Failed to fetch OTP from 1Password item #{onepassword_item.inspect}: #{err.strip}" unless st.success? && !otp.empty?
-
-      puts "gem push #{path} (using OTP from 1Password item #{onepassword_item.inspect})"
+      otp = fetch_otp.call
+      puts "gem push #{path} (using OTP from 1Password)"
       ok = system({ "GEM_HOST_OTP_CODE" => otp }, "gem", "push", path)
       abort "gem push failed for #{path}" unless ok
     else
