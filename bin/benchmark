@@ -20,10 +20,15 @@ options = {
   clients: 1000,
   channels: 6,
   subscriptions: 1,
-  broadcasts: 20,
-  cpu_waves: 10,
+  broadcasts: 50,
+  warmup_broadcasts: 5,
+  cpu_waves: 25,
+  cpu_warmup_waves: 3,
   cpu_batch: 40,
   cpu_rounds: 250,
+  campfire_msgs: 30,
+  campfire_tput_secs: 6,
+  runs: 1,
   mode: "all",
   campfire_dir: ENV.fetch("CAMPFIRE_DIR", File.expand_path("../once-campfire", COAX_ROOT)),
   verification_dir: ENV.fetch("VERIFICATION_DIR", File.expand_path("../once-campfire-verification", COAX_ROOT)),
@@ -38,11 +43,17 @@ OptionParser.new do |opts|
   opts.on("--channels N", Integer, "ActionCable channels per client (default: #{options[:channels]})") { |v| options[:channels] = v }
   opts.on("--subscriptions N", Integer, "Streams subscribed per channel (default: #{options[:subscriptions]})") { |v| options[:subscriptions] = v }
   opts.on("--broadcasts N", Integer, "Broadcasts to measure (default: #{options[:broadcasts]})") { |v| options[:broadcasts] = v }
+  opts.on("--runs N", Integer, "Repeat each suite N times and take median (default: #{options[:runs]})") { |v| options[:runs] = [v, 1].max }
   opts.on("--mode MODE", String, "Mode: all, stock, coax, ractor (default: all)") { |v| options[:mode] = v }
   opts.on("--campfire-dir PATH", String, "Path to once-campfire checkout") { |v| options[:campfire_dir] = v }
   opts.on("--verification-dir PATH", String, "Path to once-campfire-verification checkout") { |v| options[:verification_dir] = v }
   opts.on("--skip-campfire", "Skip the Campfire benchmark") { options[:skip_campfire] = true }
 end.parse!
+
+# Pin the benchmark driver (client) away from server cores on Linux so they never contend
+if RbConfig::CONFIG["host_os"] =~ /linux/ && Etc.nprocessors >= 16 && system("command -v taskset >/dev/null 2>&1")
+  system("taskset", "-cp", "12-15", Process.pid.to_s, out: IO::NULL, err: IO::NULL)
+end
 
 def parse_bytes(str)
   case str.strip.upcase
@@ -326,18 +337,20 @@ def run_synthetic_fanout(mode:, options:, mem_bytes:)
   http = Net::HTTP.new("127.0.0.1", port)
   http.start
 
+  total_iters = options[:warmup_broadcasts] + options[:broadcasts]
   total_fanout_s = 0.0
-  options[:broadcasts].times do |seq|
-    marker = "\"seq\":#{seq}"
+  total_iters.times do |iter|
+    warmup = iter < options[:warmup_broadcasts]
+    marker = "\"seq\":#{iter}"
     pending = {}
     socks.each { |s| pending[s] = true }
 
     t0 = Process.clock_gettime(Process::CLOCK_MONOTONIC)
-    http.post("/broadcast?seq=#{seq}", "")
+    http.post("/broadcast?seq=#{iter}", "")
 
     b_deadline = t0 + 15.0
     until pending.empty?
-      raise "Broadcast #{seq} timed out (#{pending.size} left)" if Process.clock_gettime(Process::CLOCK_MONOTONIC) > b_deadline
+      raise "Broadcast #{iter} timed out (#{pending.size} left)" if Process.clock_gettime(Process::CLOCK_MONOTONIC) > b_deadline
       ready = IO.select(pending.keys, nil, nil, 0.1)
       next unless ready
       now = Process.clock_gettime(Process::CLOCK_MONOTONIC)
@@ -352,14 +365,16 @@ def run_synthetic_fanout(mode:, options:, mem_bytes:)
           next unless op == 0x1
           if payload.include?(marker)
             pending.delete(s)
-            delivery_ms << dt
+            delivery_ms << dt unless warmup
           end
         end
       end
     end
-    elapsed_s = Process.clock_gettime(Process::CLOCK_MONOTONIC) - t0
-    total_fanout_s += elapsed_s
-    fanout_ms << (elapsed_s * 1000.0)
+    unless warmup
+      elapsed_s = Process.clock_gettime(Process::CLOCK_MONOTONIC) - t0
+      total_fanout_s += elapsed_s
+      fanout_ms << (elapsed_s * 1000.0)
+    end
   end
 
   http.finish rescue nil
@@ -404,7 +419,9 @@ def run_synthetic_cpu_heavy(mode:, options:, mem_bytes:)
   total_actions = 0
   total_s = 0.0
 
-  options[:cpu_waves].times do |w|
+  total_waves = options[:cpu_warmup_waves] + options[:cpu_waves]
+  total_waves.times do |w|
+    warmup = w < options[:cpu_warmup_waves]
     batch_socks = socks.first(batch_size)
     pending = {}
     t0 = Process.clock_gettime(Process::CLOCK_MONOTONIC)
@@ -438,16 +455,20 @@ def run_synthetic_cpu_heavy(mode:, options:, mem_bytes:)
           next unless op == 0x1
           if marker && payload.include?(marker)
             pending.delete(s)
-            action_ms << dt
-            total_actions += 1
+            unless warmup
+              action_ms << dt
+              total_actions += 1
+            end
           end
         end
       end
     end
 
-    elapsed_s = Process.clock_gettime(Process::CLOCK_MONOTONIC) - t0
-    total_s += elapsed_s
-    wave_ms << (elapsed_s * 1000.0)
+    unless warmup
+      elapsed_s = Process.clock_gettime(Process::CLOCK_MONOTONIC) - t0
+      total_s += elapsed_s
+      wave_ms << (elapsed_s * 1000.0)
+    end
   end
 
   _, peak_rss = read_proc_mem_mb(pid)
@@ -553,6 +574,20 @@ def run_campfire(mode:, options:, mem_bytes:, redis_url:, ref_env:, labels:, loa
   room_stream = File.read(stream_file).strip
   streams = (scrape.fetch("streams") + [room_stream]).uniq.join(",")
 
+  # Warm up Campfire (YJIT, ActiveRecord, Redis, Turbo broadcast path) before measuring
+  run_loadgen(
+    loadgen_bin, "cable",
+    "--base", base,
+    "--room", room_id,
+    "--cookie", cookie,
+    "--streams", streams,
+    "--clients", "5",
+    "--latency-msgs", "5",
+    "--interval-ms", "50",
+    "--tput-secs", "1",
+    "--posters", "1"
+  )
+
   cable_res = run_loadgen(
     loadgen_bin, "cable",
     "--base", base,
@@ -560,9 +595,9 @@ def run_campfire(mode:, options:, mem_bytes:, redis_url:, ref_env:, labels:, loa
     "--cookie", cookie,
     "--streams", streams,
     "--clients", options[:clients].to_s,
-    "--latency-msgs", options[:broadcasts].to_s,
+    "--latency-msgs", options[:campfire_msgs].to_s,
     "--interval-ms", "150",
-    "--tput-secs", "4",
+    "--tput-secs", options[:campfire_tput_secs].to_s,
     "--posters", "4"
   )
 
@@ -592,21 +627,16 @@ ensure
   FileUtils.rm_rf(tmpdir) if tmpdir
 end
 
-def print_header
-  puts "|                   | Memory (RSS) | Peak Memory (RSS) | Throughput | Fan-Out latency p50 | p90 | p99 | Delivery latency p50 | p90 | p99 |"
-  puts "|:------------------|-------------:|------------------:|-----------:|--------------------:|----:|----:|---------------------:|----:|----:|"
-end
-
 METRICS = [
-  [:rss_mb, false],
-  [:peak_mb, false],
-  [:throughput_num, true],
-  [:f_p50, false],
-  [:f_p90, false],
-  [:f_p99, false],
-  [:d_p50, false],
-  [:d_p90, false],
-  [:d_p99, false]
+  ["Memory (RSS)",          :rss_mb,         false, "less",   "more",   ->(r) { format("%.1f MB", r[:rss_mb]) }],
+  ["Peak Memory (RSS)",     :peak_mb,        false, "less",   "more",   ->(r) { format("%.1f MB", r[:peak_mb]) }],
+  ["Throughput",            :throughput_num, true,  "more",   "less",   ->(r) { r[:throughput] }],
+  ["Fan-Out latency p50",   :f_p50,          false, "faster", "slower", ->(r) { format("%.1f ms", r[:f_p50]) }],
+  ["Fan-Out latency p90",   :f_p90,          false, "faster", "slower", ->(r) { format("%.1f ms", r[:f_p90]) }],
+  ["Fan-Out latency p99",   :f_p99,          false, "faster", "slower", ->(r) { format("%.1f ms", r[:f_p99]) }],
+  ["Delivery latency p50",  :d_p50,          false, "faster", "slower", ->(r) { format("%.1f ms", r[:d_p50]) }],
+  ["Delivery latency p90",  :d_p90,          false, "faster", "slower", ->(r) { format("%.1f ms", r[:d_p90]) }],
+  ["Delivery latency p99",  :d_p99,          false, "faster", "slower", ->(r) { format("%.1f ms", r[:d_p99]) }]
 ].freeze
 
 def ratio_num(val, base_val, higher_is_better)
@@ -614,34 +644,37 @@ def ratio_num(val, base_val, higher_is_better)
   (higher_is_better ? (val.to_f / base_val) : (base_val.to_f / val)).round(1)
 end
 
-def ratio_tag(x, best_x)
+def ratio_tag(x, best_x, better_word, worse_word)
   return "" unless x
-  str = format("%.1f×", x)
-  best_x && x >= best_x && x > 1.0 ? " (**#{str}**)" : " (#{str})"
+  if x == 1.0
+    " (1.0×)"
+  elsif x > 1.0
+    str = format("%.1f× %s", x, better_word)
+    best_x && x >= best_x ? " (**#{str}**)" : " (#{str})"
+  else
+    inv = (1.0 / x).round(1)
+    format(" (%.1f× %s)", inv, worse_word)
+  end
 end
 
 def print_table(rows)
-  print_header
-  base = rows.first&.last
-  bests = METRICS.map do |key, higher|
-    rows.drop(1).filter_map { |_, r| ratio_num(r[key], base[key], higher) }.max
-  end
+  headers = ["Metric"] + rows.map(&:first)
+  puts "| " + headers.join(" | ") + " |"
+  puts "|:---|" + rows.map { "---:|" }.join
 
-  rows.each_with_index do |(label, r), idx|
-    tags = if idx == 0
-             Array.new(METRICS.size, "")
-           else
-             METRICS.each_with_index.map do |(key, higher), mi|
-               ratio_tag(ratio_num(r[key], base[key], higher), bests[mi])
-             end
-           end
-    puts format(
-      "| %-17s | %.1f MB%s | %.1f MB%s | %s%s | %.1f ms%s | %.1f ms%s | %.1f ms%s | %.1f ms%s | %.1f ms%s | %.1f ms%s |",
-      label,
-      r[:rss_mb], tags[0], r[:peak_mb], tags[1], r[:throughput], tags[2],
-      r[:f_p50], tags[3], r[:f_p90], tags[4], r[:f_p99], tags[5],
-      r[:d_p50], tags[6], r[:d_p90], tags[7], r[:d_p99], tags[8]
-    )
+  base = rows.first&.last
+  METRICS.each do |metric_label, key, higher, better_w, worse_w, formatter|
+    best_x = rows.drop(1).filter_map { |_, r| ratio_num(r[key], base[key], higher) }.max
+    cells = rows.each_with_index.map do |(_, r), idx|
+      val_str = formatter.call(r)
+      if idx == 0
+        val_str
+      else
+        tag = ratio_tag(ratio_num(r[key], base[key], higher), best_x, better_w, worse_w)
+        "#{val_str}#{tag}"
+      end
+    end
+    puts "| #{metric_label} | #{cells.join(' | ')} |"
   end
 end
 
@@ -654,16 +687,35 @@ modes = case options[:mode]
         else raise ArgumentError, "Unknown --mode: #{options[:mode]}"
         end
 
+def median_run(runs, unit)
+  return yield if runs <= 1
+  samples = Array.new(runs) { yield }
+  med = ->(key) { percentile(samples.map { |s| s[key] }.sort, 50) }
+  tput = med.call(:throughput_num)
+  {
+    rss_mb: med.call(:rss_mb),
+    peak_mb: med.call(:peak_mb),
+    throughput_num: tput,
+    throughput: fmt_rate(tput, unit),
+    f_p50: med.call(:f_p50),
+    f_p90: med.call(:f_p90),
+    f_p99: med.call(:f_p99),
+    d_p50: med.call(:d_p50),
+    d_p90: med.call(:d_p90),
+    d_p99: med.call(:d_p99)
+  }
+end
+
 $stdout.sync = true
 
 puts "In a synthetic test"
 puts ""
-print_table(modes.map { |label, mode| [label, run_synthetic_fanout(mode: mode, options: options, mem_bytes: mem_bytes)] })
+print_table(modes.map { |label, mode| [label, median_run(options[:runs], "frames/s") { run_synthetic_fanout(mode: mode, options: options, mem_bytes: mem_bytes) }] })
 
 puts ""
 puts "In a CPU-heavy synthetic test"
 puts ""
-print_table(modes.map { |label, mode| [label, run_synthetic_cpu_heavy(mode: mode, options: options, mem_bytes: mem_bytes)] })
+print_table(modes.map { |label, mode| [label, median_run(options[:runs], "req/s") { run_synthetic_cpu_heavy(mode: mode, options: options, mem_bytes: mem_bytes) }] })
 
 loadgen_bin = File.join(options[:verification_dir], "loadgen/target/release/loadgen")
 seed_dir = File.join(options[:verification_dir], "fixtures/default")
@@ -686,9 +738,11 @@ if !options[:skip_campfire] && Dir.exist?(options[:campfire_dir]) && File.execut
     puts "In Campfire (commit #{commit})"
     puts ""
     print_table(modes.map do |label, mode|
-      [label, run_campfire(mode: mode, options: options, mem_bytes: mem_bytes,
-                           redis_url: redis_url, ref_env: ref_env, labels: labels,
-                           loadgen_bin: loadgen_bin, seed_dir: seed_dir)]
+      [label, median_run(options[:runs], "frames/s") do
+        run_campfire(mode: mode, options: options, mem_bytes: mem_bytes,
+                     redis_url: redis_url, ref_env: ref_env, labels: labels,
+                     loadgen_bin: loadgen_bin, seed_dir: seed_dir)
+      end]
     end)
   ensure
     Process.kill("TERM", redis_pid) rescue nil
