@@ -168,9 +168,9 @@ module Coax
     def hibernatable?(channel)
       return false unless @config.hibernation
       klass = channel.class
-      if klass.respond_to?(:coax_hibernatable?)
-        explicit = klass.coax_hibernatable?
-        return explicit unless explicit.nil?
+      if klass.respond_to?(:coax_pinned_channel?)
+        explicit = klass.coax_pinned_channel?
+        return !explicit unless explicit.nil?
       end
       return false if channel.instance_variable_get(:@coax_pinned)
       return false if channel.instance_variable_get(:@coax_has_periodically)
@@ -186,10 +186,6 @@ module Coax
       parsed = JSON.parse(str)
       parsed.is_a?(Hash) && parsed.respond_to?(:with_indifferent_access) ? parsed.with_indifferent_access : parsed
     rescue JSON::ParserError
-      nil
-    rescue StandardError => e
-      logger = @config.logger
-      logger.warn("[Coax] Channel action error (#{identifier_str}): #{e.class}: #{e.message}") if logger && logger.respond_to?(:warn)
       nil
     end
 
@@ -257,16 +253,12 @@ module Coax
   # so `stream_from`, `stream_for`, `stop_all_streams`, `transmit`, `reject` route through C!
   module ChannelExtensions
     module ClassMethods
-      def hibernatable(val = true)
-        @coax_hibernatable = val
+      def pin_channel!(val = true)
+        @coax_pinned_channel = val
       end
 
-      def pin_channel!
-        @coax_hibernatable = false
-      end
-
-      def coax_hibernatable?
-        defined?(@coax_hibernatable) ? @coax_hibernatable : nil
+      def coax_pinned_channel?
+        defined?(@coax_pinned_channel) ? @coax_pinned_channel : nil
       end
 
       def ractor_safe!(val = true)
