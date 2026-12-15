@@ -32,7 +32,8 @@ options = {
   mode: "all",
   campfire_dir: ENV.fetch("CAMPFIRE_DIR", File.expand_path("../once-campfire", COAX_ROOT)),
   verification_dir: ENV.fetch("VERIFICATION_DIR", File.expand_path("../once-campfire-verification", COAX_ROOT)),
-  skip_campfire: false
+  skip_campfire: false,
+  only_campfire: false
 }
 
 OptionParser.new do |opts|
@@ -48,6 +49,7 @@ OptionParser.new do |opts|
   opts.on("--campfire-dir PATH", String, "Path to once-campfire checkout") { |v| options[:campfire_dir] = v }
   opts.on("--verification-dir PATH", String, "Path to once-campfire-verification checkout") { |v| options[:verification_dir] = v }
   opts.on("--skip-campfire", "Skip the Campfire benchmark") { options[:skip_campfire] = true }
+  opts.on("--only-campfire", "Run only the Campfire benchmark") { options[:only_campfire] = true }
 end.parse!
 
 # Pin the benchmark driver (client) away from server cores on Linux so they never contend
@@ -519,10 +521,13 @@ def run_campfire(mode:, options:, mem_bytes:, redis_url:, ref_env:, labels:, loa
     room = Room.find(#{room_id.to_i})
     File.write(#{stream_file.inspect}, "RoomMessagesChannel|" + RoomMessagesChannel.signed_stream_name([room, :messages]))
     mode = #{mode.inspect}
-    if mode != "stock"
+    if mode == "stock"
+      Coax.configuration.enabled = false if defined?(Coax)
+    else
       $LOAD_PATH.unshift(#{COAX_LIB.inspect})
       require "coax"
       Coax.install!
+      Coax.configuration.enabled = true
       Coax.configuration.auto_configure!(
         cable_config: ActionCable.server.config,
         cpu_count: #{options[:cpu]},
@@ -708,14 +713,16 @@ end
 
 $stdout.sync = true
 
-puts "In a synthetic test"
-puts ""
-print_table(modes.map { |label, mode| [label, median_run(options[:runs], "frames/s") { run_synthetic_fanout(mode: mode, options: options, mem_bytes: mem_bytes) }] })
+unless options[:only_campfire]
+  puts "In a synthetic test"
+  puts ""
+  print_table(modes.map { |label, mode| [label, median_run(options[:runs], "frames/s") { run_synthetic_fanout(mode: mode, options: options, mem_bytes: mem_bytes) }] })
 
-puts ""
-puts "In a CPU-heavy synthetic test"
-puts ""
-print_table(modes.map { |label, mode| [label, median_run(options[:runs], "req/s") { run_synthetic_cpu_heavy(mode: mode, options: options, mem_bytes: mem_bytes) }] })
+  puts ""
+  puts "In a CPU-heavy synthetic test"
+  puts ""
+  print_table(modes.map { |label, mode| [label, median_run(options[:runs], "req/s") { run_synthetic_cpu_heavy(mode: mode, options: options, mem_bytes: mem_bytes) }] })
+end
 
 loadgen_bin = File.join(options[:verification_dir], "loadgen/target/release/loadgen")
 seed_dir = File.join(options[:verification_dir], "fixtures/default")
