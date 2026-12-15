@@ -259,6 +259,18 @@ module Coax
       @adapter_bridge.on_stream_activated(stream) if activated
     end
 
+    def subscribe_internal_channel(record, stream_name)
+      return if stream_name.nil? || stream_name.empty?
+      cb = ->(raw) {
+        data = raw.is_a?(String) ? JSON.parse(raw) : raw
+        if data.is_a?(Hash) && data["type"] == "disconnect"
+          reconnect = data.key?("reconnect") ? data["reconnect"] : true
+          record.close(reason: "remote", reconnect: reconnect)
+        end
+      }
+      subscribe_pinned(record.conn_id, stream_name, "__coax_internal__", cb, nil)
+    end
+
     # Zero-copy native C broadcast + optional pinned Ruby callbacks
     def broadcast_raw(stream, json_payload)
       @reactor.broadcast(stream, json_payload)
@@ -269,7 +281,7 @@ module Coax
 
       listeners.each do |entry|
         begin
-          decoded = entry[:coder] ? entry[:coder].decode(json_payload) : JSON.parse(json_payload)
+          decoded = entry[:coder] ? entry[:coder].decode(json_payload) : json_payload
           entry[:cb].call(decoded)
         rescue StandardError
           nil
@@ -390,6 +402,15 @@ module Coax
         record.capture_identifiers_from!(conn_obj)
         # Tier 1: Strip Rack env / Request / Cookies immediately after connect!
         record.strip_env! if @config.strip_env
+        begin
+          if conn_obj.respond_to?(:subscribe_to_internal_channel, true)
+            conn_obj.send(:subscribe_to_internal_channel)
+          else
+            record.subscribe_internal_channel!
+          end
+        rescue StandardError => e
+          log_warn("Connection#subscribe_to_internal_channel raised #{e.class}: #{e.message}")
+        end
       end
 
       status, buffered = record.finish_connect!(rejected: rejected)

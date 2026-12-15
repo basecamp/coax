@@ -39,7 +39,8 @@ end
 
 class CustomCallbackChannel < Coax::ChannelBase
   def subscribed
-    stream_from("custom_#{params['id']}") do |decoded|
+    stream_from("custom_#{params['id']}") do |raw|
+      decoded = JSON.parse(raw)
       transmit(transformed: decoded["v"] * 2)
     end
   end

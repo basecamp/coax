@@ -268,6 +268,24 @@ module Coax
       @env_stripped = true
     end
 
+    def internal_channel_name
+      return nil if @identifiers.empty?
+      parts = @identifiers.values.filter_map do |val|
+        next if val.nil?
+        val.respond_to?(:to_gid_param) ? val.to_gid_param : val.to_s
+      end
+      return nil if parts.empty?
+      "action_cable/#{parts.sort.join(':')}"
+    end
+
+    def subscribe_internal_channel!
+      return if @internal_channel_subscribed
+      stream = internal_channel_name
+      return unless stream
+      @internal_channel_subscribed = true
+      @engine.subscribe_internal_channel(self, stream)
+    end
+
     def transmit(cable_message)
       return if closed?
       json = cable_message.is_a?(String) ? cable_message : JSON.generate(cable_message)

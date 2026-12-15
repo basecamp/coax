@@ -348,7 +348,14 @@ module Coax
       conn_id = instance_variable_get(:@coax_conn_id)
       return super(payload, via: via) unless target && conn_id
 
-      target.send_text(conn_id, JSON.generate(identifier: @identifier, message: payload))
+      if defined?(ActiveSupport::Notifications) && ActiveSupport::Notifications.notifier.listening?("transmit.action_cable")
+        event_payload = { channel_class: self.class.name, data: payload, via: via }
+        ActiveSupport::Notifications.instrument("transmit.action_cable", event_payload) do
+          target.send_text(conn_id, JSON.generate(identifier: @identifier, message: payload))
+        end
+      else
+        target.send_text(conn_id, JSON.generate(identifier: @identifier, message: payload))
+      end
     end
 
     def reject

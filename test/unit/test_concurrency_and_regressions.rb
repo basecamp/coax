@@ -20,8 +20,8 @@ class ConcurrencyAndRegressionsTest < Minitest::Test
 
   class PinnedCallbackChannel < Coax::ChannelBase
     def subscribed
-      stream_from("alerts:#{params['room']}") do |msg|
-        transmit(alert: msg)
+      stream_from("alerts:#{params['room']}") do |raw|
+        transmit(alert: JSON.parse(raw))
       end
     end
   end
@@ -364,6 +364,30 @@ class ConcurrencyAndRegressionsTest < Minitest::Test
     evicted = closed_with_1008 ||
               (RbConfig::CONFIG["host_os"] =~ /mswin|mingw|cygwin/ && engine.stats[:active_connections] == 0)
     assert evicted, "Abusive client should be closed with 1008 policy violation"
+  ensure
+    c1&.close rescue nil
+    engine&.stop
+  end
+
+  def test_internal_channel_remote_disconnect_and_post_subscribe_hook
+    conn_class = Class.new(Coax::ConnectionBase) do
+      identified_by :user_id
+
+      def connect
+        self.user_id = env["HTTP_X_USER_ID"]
+      end
+    end
+
+    engine = make_engine(workers: 2, io_threads: 1)
+    s1, c1 = UNIXSocket.pair
+    engine.attach_socket(s1, connection_class: conn_class, env: { "HTTP_X_USER_ID" => "user_99" })
+    assert_equal "welcome", ws_read_json(c1, timeout: 2.0)["type"]
+
+    # Simulate ActionCable.server.remote_connections.where(user_id: "user_99").disconnect(reconnect: false)
+    engine.broadcast("action_cable/user_99", JSON.generate(type: "disconnect", reconnect: false))
+
+    disconnect = ws_read_json(c1, timeout: 2.0)
+    assert_equal({ "type" => "disconnect", "reason" => "remote", "reconnect" => false }, disconnect)
   ensure
     c1&.close rescue nil
     engine&.stop

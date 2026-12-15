@@ -20,8 +20,7 @@ module Coax
 
     def broadcast(broadcasting, message, coder: ActiveSupport::JSON)
       if Coax.configuration.enabled && !(coax_test_adapter? && @coax_engine.nil?)
-        encoded = coder ? coder.encode(message) : message
-        coax_engine.broadcast(broadcasting.to_s, encoded)
+        broadcast_with_instrumentation(broadcasting.to_s, message, coder)
       else
         super
       end
@@ -51,6 +50,19 @@ module Coax
 
     def coax_test_adapter?
       defined?(ActionCable::SubscriptionAdapter::Test) && pubsub.is_a?(ActionCable::SubscriptionAdapter::Test)
+    end
+
+    def broadcast_with_instrumentation(stream, message, coder)
+      if defined?(ActiveSupport::Notifications) && ActiveSupport::Notifications.notifier.listening?("broadcast.action_cable")
+        payload = { broadcasting: stream, message: message, coder: coder }
+        ActiveSupport::Notifications.instrument("broadcast.action_cable", payload) do
+          encoded = coder ? coder.encode(message) : message
+          coax_engine.broadcast(stream, encoded)
+        end
+      else
+        encoded = coder ? coder.encode(message) : message
+        coax_engine.broadcast(stream, encoded)
+      end
     end
 
     def coax_websocket_upgrade?(env)
@@ -95,6 +107,14 @@ module Coax
     def beat
       if instance_variable_get(:@coax_record)
         nil
+      else
+        super
+      end
+    end
+
+    def subscribe_to_internal_channel
+      if (rec = instance_variable_get(:@coax_record))
+        rec.subscribe_internal_channel!
       else
         super
       end
