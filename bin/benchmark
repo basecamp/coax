@@ -597,26 +597,52 @@ def print_header
   puts "|:------------------|-------------:|------------------:|-----------:|--------------------:|----:|----:|---------------------:|----:|----:|"
 end
 
-def ratio_tag(val, base_val, higher_is_better: false)
-  return "" unless base_val && base_val > 0 && val && val > 0
-  x = higher_is_better ? (val.to_f / base_val) : (base_val.to_f / val)
-  format(" (%.1f×)", x)
+METRICS = [
+  [:rss_mb, false],
+  [:peak_mb, false],
+  [:throughput_num, true],
+  [:f_p50, false],
+  [:f_p90, false],
+  [:f_p99, false],
+  [:d_p50, false],
+  [:d_p90, false],
+  [:d_p99, false]
+].freeze
+
+def ratio_num(val, base_val, higher_is_better)
+  return nil unless base_val && base_val > 0 && val && val > 0
+  (higher_is_better ? (val.to_f / base_val) : (base_val.to_f / val)).round(1)
 end
 
-def print_row(label, r, base = nil)
-  puts format(
-    "| %-17s | %.1f MB%s | %.1f MB%s | %s%s | %.1f ms%s | %.1f ms%s | %.1f ms%s | %.1f ms%s | %.1f ms%s | %.1f ms%s |",
-    label,
-    r[:rss_mb],  base ? ratio_tag(r[:rss_mb],  base[:rss_mb])  : "",
-    r[:peak_mb], base ? ratio_tag(r[:peak_mb], base[:peak_mb]) : "",
-    r[:throughput], base ? ratio_tag(r[:throughput_num], base[:throughput_num], higher_is_better: true) : "",
-    r[:f_p50], base ? ratio_tag(r[:f_p50], base[:f_p50]) : "",
-    r[:f_p90], base ? ratio_tag(r[:f_p90], base[:f_p90]) : "",
-    r[:f_p99], base ? ratio_tag(r[:f_p99], base[:f_p99]) : "",
-    r[:d_p50], base ? ratio_tag(r[:d_p50], base[:d_p50]) : "",
-    r[:d_p90], base ? ratio_tag(r[:d_p90], base[:d_p90]) : "",
-    r[:d_p99], base ? ratio_tag(r[:d_p99], base[:d_p99]) : ""
-  )
+def ratio_tag(x, best_x)
+  return "" unless x
+  str = format("%.1f×", x)
+  best_x && x >= best_x && x > 1.0 ? " (**#{str}**)" : " (#{str})"
+end
+
+def print_table(rows)
+  print_header
+  base = rows.first&.last
+  bests = METRICS.map do |key, higher|
+    rows.drop(1).filter_map { |_, r| ratio_num(r[key], base[key], higher) }.max
+  end
+
+  rows.each_with_index do |(label, r), idx|
+    tags = if idx == 0
+             Array.new(METRICS.size, "")
+           else
+             METRICS.each_with_index.map do |(key, higher), mi|
+               ratio_tag(ratio_num(r[key], base[key], higher), bests[mi])
+             end
+           end
+    puts format(
+      "| %-17s | %.1f MB%s | %.1f MB%s | %s%s | %.1f ms%s | %.1f ms%s | %.1f ms%s | %.1f ms%s | %.1f ms%s | %.1f ms%s |",
+      label,
+      r[:rss_mb], tags[0], r[:peak_mb], tags[1], r[:throughput], tags[2],
+      r[:f_p50], tags[3], r[:f_p90], tags[4], r[:f_p99], tags[5],
+      r[:d_p50], tags[6], r[:d_p90], tags[7], r[:d_p99], tags[8]
+    )
+  end
 end
 
 mem_bytes = parse_bytes(options[:mem])
@@ -632,24 +658,12 @@ $stdout.sync = true
 
 puts "In a synthetic test"
 puts ""
-print_header
-base = nil
-modes.each do |label, mode|
-  r = run_synthetic_fanout(mode: mode, options: options, mem_bytes: mem_bytes)
-  print_row(label, r, base)
-  base ||= r
-end
+print_table(modes.map { |label, mode| [label, run_synthetic_fanout(mode: mode, options: options, mem_bytes: mem_bytes)] })
 
 puts ""
 puts "In a CPU-heavy synthetic test"
 puts ""
-print_header
-base = nil
-modes.each do |label, mode|
-  r = run_synthetic_cpu_heavy(mode: mode, options: options, mem_bytes: mem_bytes)
-  print_row(label, r, base)
-  base ||= r
-end
+print_table(modes.map { |label, mode| [label, run_synthetic_cpu_heavy(mode: mode, options: options, mem_bytes: mem_bytes)] })
 
 loadgen_bin = File.join(options[:verification_dir], "loadgen/target/release/loadgen")
 seed_dir = File.join(options[:verification_dir], "fixtures/default")
@@ -671,15 +685,11 @@ if !options[:skip_campfire] && Dir.exist?(options[:campfire_dir]) && File.execut
     puts ""
     puts "In Campfire (commit #{commit})"
     puts ""
-    print_header
-    base = nil
-    modes.each do |label, mode|
-      r = run_campfire(mode: mode, options: options, mem_bytes: mem_bytes,
-                       redis_url: redis_url, ref_env: ref_env, labels: labels,
-                       loadgen_bin: loadgen_bin, seed_dir: seed_dir)
-      print_row(label, r, base)
-      base ||= r
-    end
+    print_table(modes.map do |label, mode|
+      [label, run_campfire(mode: mode, options: options, mem_bytes: mem_bytes,
+                           redis_url: redis_url, ref_env: ref_env, labels: labels,
+                           loadgen_bin: loadgen_bin, seed_dir: seed_dir)]
+    end)
   ensure
     Process.kill("TERM", redis_pid) rescue nil
     Process.waitpid(redis_pid) rescue nil
