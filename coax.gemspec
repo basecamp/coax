@@ -7,11 +7,10 @@ Gem::Specification.new do |spec|
   spec.version = Coax::VERSION
   spec.authors = ["Stanko K.R."]
   spec.email = "stanko@37signals.com"
-  spec.summary = "Native C11 accelerator for Rails ActionCable"
+  spec.summary = "ActionCable, but faster and more efficient"
   spec.description = <<~DESC
-    Coax is a drop-in native C11 accelerator for Rails ActionCable that slashes
-    per-connection memory, moves WebSocket I/O, heartbeats, and pub/sub fan-out
-    off the Ruby GVL, hibernates idle channels, and absorbs connection stampedes.
+    Coax is a drop-in native accelerator for ActionCable.
+    Same Channels, same Connections, just faster, or more efficient, or both.
   DESC
   spec.homepage = "https://github.com/basecamp/coax"
   spec.license = "MIT"
