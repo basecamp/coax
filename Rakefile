@@ -196,16 +196,35 @@ namespace :package do
   task all: [:source, :native]
 end
 
-desc "Build and publish source + precompiled platform gems to RubyGems (set DRY_RUN=1 to build without pushing)"
+desc "Build and publish source + precompiled platform gems to RubyGems (supports -- --1p-item ITEM or ONEPASSWORD_ITEM, DRY_RUN=1)"
 task :publish do
-  unless ENV["ALLOW_DIRTY"] == "1"
+  require "open3"
+  require "optparse"
+
+  onepassword_item = ENV["ONEPASSWORD_ITEM"]
+  dry_run = ENV["DRY_RUN"] == "1"
+  skip_tag = ENV["SKIP_TAG"] == "1"
+  allow_dirty = ENV["ALLOW_DIRTY"] == "1"
+
+  if (sep = ARGV.index("--"))
+    extra = ARGV[(sep + 1)..]
+    OptionParser.new do |o|
+      o.on("--1p-item ITEM", "1Password item name/ID to fetch RubyGems OTP from via `op`") { |v| onepassword_item = v }
+      o.on("--dry-run", "Build gems without pushing or tagging") { dry_run = true }
+      o.on("--skip-tag", "Skip creating and pushing git tag") { skip_tag = true }
+      o.on("--allow-dirty", "Allow publishing with a dirty git working tree") { allow_dirty = true }
+    end.parse!(extra.dup)
+    # Prevent Rake from treating extra args after `--` as task names
+    extra.each { |arg| task(arg.to_sym) {} }
+  end
+
+  unless allow_dirty
     status = `git status --porcelain`.strip
     abort "Working tree is dirty. Commit or stash changes first (or set ALLOW_DIRTY=1)." unless status.empty?
   end
 
   version = COAX_GEMSPEC.version.to_s
   tag = "v#{version}"
-  dry_run = ENV["DRY_RUN"] == "1"
 
   platforms =
     if ENV["PLATFORMS"] && !ENV["PLATFORMS"].empty?
@@ -233,10 +252,20 @@ task :publish do
   end
 
   expected_gems.each do |path|
-    sh "gem", "push", path
+    if onepassword_item && !onepassword_item.empty?
+      otp, err, st = Open3.capture3("op", "item", "get", onepassword_item, "--otp")
+      otp = otp.strip
+      abort "Failed to fetch OTP from 1Password item #{onepassword_item.inspect}: #{err.strip}" unless st.success? && !otp.empty?
+
+      puts "gem push #{path} (using OTP from 1Password item #{onepassword_item.inspect})"
+      ok = system({ "GEM_HOST_OTP_CODE" => otp }, "gem", "push", path)
+      abort "gem push failed for #{path}" unless ok
+    else
+      sh "gem", "push", path
+    end
   end
 
-  unless ENV["SKIP_TAG"] == "1"
+  unless skip_tag
     unless system("git", "rev-parse", "-q", "--verify", "refs/tags/#{tag}", out: File::NULL, err: File::NULL)
       sh "git", "tag", "-a", tag, "-m", "Release #{version}"
       sh "git", "push", "origin", tag
