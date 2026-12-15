@@ -1,12 +1,16 @@
 #ifndef COAX_PLATFORM_H
 #define COAX_PLATFORM_H
 
-#ifndef _WIN32
+#ifdef __linux__
   #ifndef _POSIX_C_SOURCE
     #define _POSIX_C_SOURCE 200809L
   #endif
   #ifndef _DEFAULT_SOURCE
     #define _DEFAULT_SOURCE
+  #endif
+#elif defined(__APPLE__)
+  #ifndef _DARWIN_C_SOURCE
+    #define _DARWIN_C_SOURCE 1
   #endif
 #endif
 
