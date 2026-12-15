@@ -74,5 +74,15 @@ module Coax
         super
       end
     end
+
+    # Native C reactor already sends the RFC 6455 ActionCable ping frame off-GVL.
+    # Keep super-call in subclass `def beat; super; ...; end` as a fast no-op.
+    def beat
+      if instance_variable_get(:@coax_record)
+        nil
+      else
+        super
+      end
+    end
   end
 end

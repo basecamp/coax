@@ -135,7 +135,8 @@ void coax_conn_free(coax_conn_pool_t *pool, coax_conn_t *c) {
 
 bool coax_conn_enqueue(coax_conn_pool_t *pool, coax_conn_t *c, coax_buf_t *buf) {
     if (!c || !buf || c->state == COAX_CONN_STATE_FREE) return false;
-    if (c->wq_bytes + buf->len > pool->max_write_queue_bytes) {
+    if (buf->len > pool->max_write_queue_bytes ||
+        c->wq_bytes > pool->max_write_queue_bytes - buf->len) {
         pool->slow_consumer_drops++;
         return false;
     }
@@ -196,12 +197,15 @@ int coax_conn_flush(coax_conn_t *c) {
     return 0; /* Fully drained */
 }
 
+#define COAX_MAX_SUBS_PER_CONN 1024U
+
 bool coax_conn_add_sub(coax_conn_t *c, uint32_t stream_id, uint32_t ident_id) {
     for (uint16_t i = 0; i < c->sub_count; i++) {
         if (c->subs[i].stream_id == stream_id && c->subs[i].ident_id == ident_id) {
             return true; /* Already subscribed */
         }
     }
+    if (c->sub_count >= COAX_MAX_SUBS_PER_CONN) return false;
     if (c->sub_count == c->sub_cap) {
         uint16_t new_cap = c->sub_cap ? (uint16_t)(c->sub_cap * 2) : 4;
         coax_conn_sub_t *ns = (coax_conn_sub_t *)realloc(c->subs, (size_t)new_cap * sizeof(coax_conn_sub_t));

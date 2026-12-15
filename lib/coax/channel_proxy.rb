@@ -162,7 +162,14 @@ module Coax
 
     def resolve_channel_class(name)
       return nil unless name.is_a?(String) && !name.empty?
-      Object.const_get(name)
+      return nil unless name.match?(/\A[A-Z][A-Za-z0-9_]*(?:::[A-Z][A-Za-z0-9_]*)*\z/)
+
+      klass = Object.const_get(name)
+      return nil unless klass.is_a?(Class)
+
+      valid = (defined?(ActionCable::Channel::Base) && klass < ActionCable::Channel::Base) ||
+              (klass < Coax::ChannelBase)
+      valid ? klass : nil
     rescue NameError
       nil
     end
@@ -185,10 +192,9 @@ module Coax
         channel.perform_action(data)
       else
         action = data["action"] || "receive"
-        if channel.respond_to?(action)
-          m = channel.method(action)
-          m.arity == 0 ? channel.public_send(action) : channel.public_send(action, data)
-        end
+        return unless action.is_a?(String) && channel.class.coax_processable_action?(action)
+        m = channel.method(action)
+        m.arity == 0 ? channel.public_send(action) : channel.public_send(action, data)
       end
     end
 
@@ -236,6 +242,17 @@ module Coax
 
       def coax_ractor_safe?
         defined?(@coax_ractor_safe) ? @coax_ractor_safe : nil
+      end
+
+      def coax_processable_action?(action)
+        return false unless action.is_a?(String) && !action.empty?
+        if respond_to?(:action_methods)
+          action_methods.include?(action)
+        else
+          allowed = public_instance_methods(true) - Coax::ChannelBase.public_instance_methods(true)
+          allowed << :receive if public_method_defined?(:receive)
+          allowed.include?(action.to_sym)
+        end
       end
     end
 

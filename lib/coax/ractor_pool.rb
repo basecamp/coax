@@ -75,12 +75,12 @@ module Coax
             job = inbox.receive
             break if job == :shutdown
 
-            conn_id, class_name, identifier, data_json, identifiers = job
+            conn_id, class_name, identifier, data_json, identifiers, action = job
             begin
               klass = (class_cache[class_name] ||= Object.const_get(class_name))
               params = JSON.parse(identifier)
               data = JSON.parse(data_json)
-              next unless data.is_a?(Hash)
+              next unless data.is_a?(Hash) && action.is_a?(String) && !action.empty?
 
               conn_proxy = Coax::RactorConnectionProxy.new(conn_id, shared_reactor, identifiers)
               channel = klass.allocate
@@ -90,7 +90,6 @@ module Coax
               channel.instance_variable_set(:@coax_reactor, shared_reactor)
               channel.instance_variable_set(:@coax_conn_id, conn_id)
 
-              action = data["action"] || "receive"
               if channel.respond_to?(action)
                 method_obj = channel.method(action)
                 method_obj.arity == 0 ? channel.public_send(action) : channel.public_send(action, data)
@@ -107,14 +106,14 @@ module Coax
       self
     end
 
-    def dispatch(conn_id, class_name, identifier, data_json, identifiers)
+    def dispatch(conn_id, class_name, identifier, data_json, identifiers, action)
       return false unless @running && !@inboxes.empty?
       target = @inboxes[conn_id % @inboxes.size]
       safe_ids = {}
       identifiers.each do |k, v|
         safe_ids[k] = v if v.nil? || v.is_a?(Integer) || v.is_a?(Float) || v.is_a?(String) || v.is_a?(Symbol) || v == true || v == false
       end
-      target.send([conn_id, class_name, identifier, data_json, safe_ids])
+      target.send([conn_id, class_name, identifier, data_json, safe_ids, action])
       true
     end
 

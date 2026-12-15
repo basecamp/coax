@@ -1,0 +1,236 @@
+# frozen_string_literal: true
+
+require_relative "../test_helper"
+
+class SecSlowAuthConn < Coax::ConnectionBase
+  identified_by :user_id
+
+  def connect
+    sleep 0.08
+    reject_unauthorized_connection if env["HTTP_X_USER_ID"] == "evil"
+    self.user_id = env["HTTP_X_USER_ID"]
+  end
+end
+
+class SecRevocableConn < Coax::ConnectionBase
+  class << self
+    attr_accessor :revoked
+  end
+
+  def connect
+    @ok = true
+  end
+
+  def beat
+    if self.class.revoked
+      coax_record.close(reason: "unauthorized", reconnect: false)
+    end
+  end
+end
+
+class SecTestChannel < Coax::ChannelBase
+  ractor_safe!
+
+  class << self
+    attr_accessor :subscribed_calls, :action_calls
+  end
+  self.subscribed_calls = 0
+  self.action_calls = 0
+
+  def subscribed
+    self.class.subscribed_calls += 1
+    stream_from "sec_room"
+  end
+
+  def safe_echo(data)
+    transmit(ok: data["v"], user: connection.user_id)
+  end
+end
+
+class SecMainChannel < Coax::ChannelBase
+  def subscribed
+    stream_from "sec_main"
+  end
+
+  def safe_ping
+    transmit(pong: true, user: connection.user_id)
+  end
+end
+
+class TestSecurityHardening < Minitest::Test
+  include WsTestHelper
+
+  FakeCableConfig = Struct.new(:allowed_request_origins, :disable_request_forgery_protection, :allow_same_origin_as_host, keyword_init: true)
+  FakeServer = Struct.new(:config)
+
+  def test_blocks_arbitrary_constant_instantiation_on_subscribe
+    cfg = Coax::Configuration.new
+    cfg.heartbeat_interval_ms = 60_000
+    eng = Coax::Engine.new(cfg)
+    eng.start
+
+    s_srv, s_cli = UNIXSocket.pair
+    eng.attach_socket(s_srv, connection_class: SecSlowAuthConn, env: { "HTTP_X_USER_ID" => "ok" })
+    assert_equal({ "type" => "welcome" }, ws_read_json(s_cli, timeout: 3.0))
+
+    %w[File IO Object String Dir Kernel ::File NonExistent::Class].each do |bad_const|
+      ident = JSON.generate(channel: bad_const)
+      s_cli.write(ws_client_frame(JSON.generate(command: "subscribe", identifier: ident)))
+      reply = ws_read_json(s_cli, timeout: 3.0)
+      assert_equal({ "identifier" => ident, "type" => "reject_subscription" }, reply,
+                   "Expected #{bad_const} to be rejected as a channel")
+    end
+
+    s_cli.close
+  ensure
+    eng&.stop
+  end
+
+  def test_blocks_arbitrary_method_invocation_on_main_and_ractor_channels
+    cfg = Coax::Configuration.new
+    cfg.heartbeat_interval_ms = 60_000
+    cfg.ractor_workers = 2
+    eng = Coax::Engine.new(cfg)
+    eng.start
+
+    s_srv, s_cli = UNIXSocket.pair
+    eng.attach_socket(s_srv, connection_class: SecSlowAuthConn, env: { "HTTP_X_USER_ID" => "alice" })
+    assert_equal({ "type" => "welcome" }, ws_read_json(s_cli, timeout: 3.0))
+
+    ractor_id = JSON.generate(channel: "SecTestChannel")
+    main_id = JSON.generate(channel: "SecMainChannel")
+
+    [ractor_id, main_id].each do |ident|
+      s_cli.write(ws_client_frame(JSON.generate(command: "subscribe", identifier: ident)))
+      assert_equal({ "identifier" => ident, "type" => "confirm_subscription" }, ws_read_json(s_cli, timeout: 3.0))
+    end
+
+    # Attempt disallowed methods on BOTH Ractor and main-Ractor channels
+    %w[send public_send instance_eval subscribed unsubscribed stream_from stop_all_streams exit freeze].each do |bad_action|
+      s_cli.write(ws_client_frame(JSON.generate(
+        command: "message", identifier: ractor_id, data: JSON.generate(action: bad_action)
+      )))
+      s_cli.write(ws_client_frame(JSON.generate(
+        command: "message", identifier: main_id, data: JSON.generate(action: bad_action)
+      )))
+    end
+
+    # Legitimate actions still work immediately after blocked attempts
+    s_cli.write(ws_client_frame(JSON.generate(
+      command: "message", identifier: ractor_id, data: JSON.generate(action: "safe_echo", v: 123)
+    )))
+    assert_equal({ "ok" => 123, "user" => "alice" }, ws_read_json(s_cli, timeout: 3.0)["message"])
+
+    s_cli.write(ws_client_frame(JSON.generate(
+      command: "message", identifier: main_id, data: JSON.generate(action: "safe_ping")
+    )))
+    assert_equal({ "pong" => true, "user" => "alice" }, ws_read_json(s_cli, timeout: 3.0)["message"])
+
+    s_cli.close
+  ensure
+    eng&.stop
+  end
+
+  def test_pre_auth_connect_gate_blocks_unauthorized_pipelining_and_buffers_authorized
+    cfg = Coax::Configuration.new
+    cfg.heartbeat_interval_ms = 60_000
+    cfg.worker_threads = 4
+    eng = Coax::Engine.new(cfg)
+    eng.start
+
+    SecTestChannel.subscribed_calls = 0
+
+    # 1. Unauthorized client pipelines subscribe immediately before slow connect finishes
+    s_srv, s_cli = UNIXSocket.pair
+    eng.attach_socket(s_srv, connection_class: SecSlowAuthConn, env: { "HTTP_X_USER_ID" => "evil" })
+    ident = JSON.generate(channel: "SecTestChannel")
+    s_cli.write(ws_client_frame(JSON.generate(command: "subscribe", identifier: ident)))
+
+    disc = ws_read_json(s_cli, timeout: 3.0)
+    assert_equal "disconnect", disc["type"]
+    assert_equal "unauthorized", disc["reason"]
+    assert_equal 0, SecTestChannel.subscribed_calls, "Unauthorized pipelined subscribe must NEVER run!"
+    s_cli.close
+
+    # 2. Authorized client pipelines subscribe before slow connect finishes -> safely buffered & replayed
+    s_srv2, s_cli2 = UNIXSocket.pair
+    eng.attach_socket(s_srv2, connection_class: SecSlowAuthConn, env: { "HTTP_X_USER_ID" => "bob" })
+    main_id = JSON.generate(channel: "SecMainChannel")
+    s_cli2.write(ws_client_frame(JSON.generate(command: "subscribe", identifier: main_id)))
+    s_cli2.write(ws_client_frame(JSON.generate(command: "message", identifier: main_id, data: JSON.generate(action: "safe_ping"))))
+
+    assert_equal({ "type" => "welcome" }, ws_read_json(s_cli2, timeout: 3.0))
+    assert_equal({ "identifier" => main_id, "type" => "confirm_subscription" }, ws_read_json(s_cli2, timeout: 3.0))
+    assert_equal({ "pong" => true, "user" => "bob" }, ws_read_json(s_cli2, timeout: 3.0)["message"])
+    s_cli2.close
+  ensure
+    eng&.stop
+  end
+
+  def test_origin_cswsh_checks_and_ws_version_and_crlf_guard
+    cfg = Coax::Configuration.new
+    cfg.heartbeat_interval_ms = 60_000
+    eng = Coax::Engine.new(cfg)
+    eng.start
+
+    server = FakeServer.new(
+      FakeCableConfig.new(
+        allowed_request_origins: ["https://trusted.example"],
+        disable_request_forgery_protection: false,
+        allow_same_origin_as_host: true
+      )
+    )
+
+    base_env = {
+      "HTTP_UPGRADE" => "websocket",
+      "HTTP_CONNECTION" => "Upgrade",
+      "HTTP_SEC_WEBSOCKET_KEY" => "dGhlIHNhbXBsZSBub25jZQ==",
+      "HTTP_SEC_WEBSOCKET_VERSION" => "13",
+      "HTTP_HOST" => "app.example",
+      "rack.url_scheme" => "http",
+      "rack.hijack" => -> { raise "must not hijack!" }
+    }
+
+    # Missing Origin -> 403
+    status, _, _ = eng.handle_rack_upgrade(base_env, connection_class: SecSlowAuthConn, server: server)
+    assert_equal 403, status
+
+    # Spoofed X-Forwarded-Host -> still 403!
+    spoof_env = base_env.merge("HTTP_ORIGIN" => "http://evil.example", "HTTP_X_FORWARDED_HOST" => "evil.example")
+    status2, _, _ = eng.handle_rack_upgrade(spoof_env, connection_class: SecSlowAuthConn, server: server)
+    assert_equal 403, status2
+
+    # Invalid Sec-WebSocket-Version -> 400
+    bad_ver_env = base_env.merge("HTTP_ORIGIN" => "http://app.example", "HTTP_SEC_WEBSOCKET_VERSION" => "8")
+    status3, _, _ = eng.handle_rack_upgrade(bad_ver_env, connection_class: SecSlowAuthConn, server: server)
+    assert_equal 400, status3
+
+    # CRLF injection attempt in ws_handshake_response protocol -> rejected!
+    assert_raises(RuntimeError) do
+      Coax::Native.ws_handshake_response("dGhlIHNhbXBsZSBub25jZQ==", "actioncable-v1-json\r\nX-Evil: 1")
+    end
+  ensure
+    eng&.stop
+  end
+
+  def test_overridden_connection_beat_disconnects_revoked_session
+    SecRevocableConn.revoked = false
+    cfg = Coax::Configuration.new
+    cfg.heartbeat_interval_ms = 200
+    eng = Coax::Engine.new(cfg)
+    eng.start
+
+    s_srv, s_cli = UNIXSocket.pair
+    eng.attach_socket(s_srv, connection_class: SecRevocableConn)
+    assert_equal({ "type" => "welcome" }, ws_read_json(s_cli, timeout: 3.0))
+
+    # Revoke session -> overridden Connection#beat should disconnect client!
+    SecRevocableConn.revoked = true
+    disc = ws_read_json(s_cli, timeout: 3.0)
+    assert_equal "disconnect", disc["type"]
+    assert_equal "unauthorized", disc["reason"]
+    s_cli.close
+  ensure
+    eng&.stop
+  end
+end

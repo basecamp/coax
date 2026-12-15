@@ -84,6 +84,7 @@ void coax_pubsub_destroy(coax_pubsub_t *ps) {
         free(ps->ident_buckets);
     }
     free(ps->ident_by_id);
+    free(ps->ident_free_ids);
 
     if (ps->stream_buckets) {
         for (uint32_t i = 0; i < ps->stream_bucket_count; i++) {
@@ -105,6 +106,7 @@ void coax_pubsub_destroy(coax_pubsub_t *ps) {
         free(ps->stream_buckets);
     }
     free(ps->stream_by_id);
+    free(ps->stream_free_ids);
     memset(ps, 0, sizeof(*ps));
 }
 
@@ -129,7 +131,11 @@ static coax_ident_entry_t *ident_intern(coax_pubsub_t *ps, const char *raw, size
     if (!e->escaped) { free(e->raw); free(e); return NULL; }
     e->hash = h;
     e->refcnt = 1;
-    e->id = ps->ident_next_id++;
+    if (ps->ident_free_count > 0) {
+        e->id = ps->ident_free_ids[--ps->ident_free_count];
+    } else {
+        e->id = ps->ident_next_id++;
+    }
 
     if (e->id >= ps->ident_id_cap) {
         uint32_t new_cap = ps->ident_id_cap ? ps->ident_id_cap * 2 : 256;
@@ -177,6 +183,17 @@ static void ident_release(coax_pubsub_t *ps, uint32_t ident_id) {
     }
     ps->ident_by_id[ident_id] = NULL;
     ps->ident_count--;
+    if (ps->ident_free_count == ps->ident_free_cap) {
+        uint32_t new_cap = ps->ident_free_cap ? ps->ident_free_cap * 2 : 128;
+        uint32_t *nf = (uint32_t *)realloc(ps->ident_free_ids, (size_t)new_cap * sizeof(uint32_t));
+        if (nf) {
+            ps->ident_free_ids = nf;
+            ps->ident_free_cap = new_cap;
+        }
+    }
+    if (ps->ident_free_count < ps->ident_free_cap) {
+        ps->ident_free_ids[ps->ident_free_count++] = ident_id;
+    }
     free(e->raw);
     free(e->escaped);
     free(e);
@@ -207,7 +224,11 @@ static coax_stream_entry_t *stream_get_or_create(coax_pubsub_t *ps, const char *
     s->name[len] = '\0';
     s->name_len = (uint32_t)len;
     s->hash = fnv1a_hash(name, len);
-    s->id = ps->stream_next_id++;
+    if (ps->stream_free_count > 0) {
+        s->id = ps->stream_free_ids[--ps->stream_free_count];
+    } else {
+        s->id = ps->stream_next_id++;
+    }
 
     if (s->id >= ps->stream_id_cap) {
         uint32_t new_cap = ps->stream_id_cap ? ps->stream_id_cap * 2 : 256;
@@ -248,6 +269,17 @@ static void stream_remove_if_empty(coax_pubsub_t *ps, coax_stream_entry_t *s,
     }
     if (s->id < ps->stream_id_cap) {
         ps->stream_by_id[s->id] = NULL;
+    }
+    if (ps->stream_free_count == ps->stream_free_cap) {
+        uint32_t new_cap = ps->stream_free_cap ? ps->stream_free_cap * 2 : 128;
+        uint32_t *nf = (uint32_t *)realloc(ps->stream_free_ids, (size_t)new_cap * sizeof(uint32_t));
+        if (nf) {
+            ps->stream_free_ids = nf;
+            ps->stream_free_cap = new_cap;
+        }
+    }
+    if (ps->stream_free_count < ps->stream_free_cap) {
+        ps->stream_free_ids[ps->stream_free_count++] = s->id;
     }
     ps->stream_count--;
     free(s->name);

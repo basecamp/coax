@@ -44,6 +44,9 @@ typedef struct coax_pubsub {
     coax_ident_entry_t **ident_by_id;
     uint32_t ident_id_cap;
     uint32_t ident_next_id;
+    uint32_t *ident_free_ids;
+    uint32_t ident_free_count;
+    uint32_t ident_free_cap;
     uint32_t ident_count;
 
     /* Stream table */
@@ -52,6 +55,9 @@ typedef struct coax_pubsub {
     coax_stream_entry_t **stream_by_id;
     uint32_t stream_id_cap;
     uint32_t stream_next_id;
+    uint32_t *stream_free_ids;
+    uint32_t stream_free_count;
+    uint32_t stream_free_cap;
     uint32_t stream_count;
 
     /* Stats */

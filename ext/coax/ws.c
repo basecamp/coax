@@ -145,9 +145,17 @@ coax_buf_t *coax_ws_build_handshake_response(const char *client_key, size_t key_
     char accept[29];
     coax_ws_accept_key(client_key, key_len, accept);
 
+    if (protocol && proto_len > 0) {
+        if (proto_len >= 128) return NULL;
+        for (size_t i = 0; i < proto_len; i++) {
+            unsigned char ch = (unsigned char)protocol[i];
+            if (ch < 0x21 || ch > 0x7E || ch == ',' || ch == ';') return NULL;
+        }
+    }
+
     char resp[512];
     int n;
-    if (protocol && proto_len > 0 && proto_len < 128) {
+    if (protocol && proto_len > 0) {
         n = snprintf(resp, sizeof(resp),
                      "HTTP/1.1 101 Switching Protocols\r\n"
                      "Upgrade: websocket\r\n"
@@ -438,7 +446,8 @@ coax_ws_err_t coax_ws_parser_feed(coax_ws_parser_t *p, const uint8_t *data, size
             if (p->hdr_pos == 2) {
                 p->payload_len = coax_read_be16(p->hdr_tmp);
                 if (p->payload_len > p->max_frame_size ||
-                    p->msg_len + p->payload_len > p->max_frame_size) {
+                    p->msg_len > p->max_frame_size ||
+                    p->payload_len > (uint64_t)(p->max_frame_size - p->msg_len)) {
                     return COAX_WS_ERR_TOO_LARGE;
                 }
                 p->hdr_pos = 0;
@@ -452,7 +461,8 @@ coax_ws_err_t coax_ws_parser_feed(coax_ws_parser_t *p, const uint8_t *data, size
                 if (p->hdr_tmp[0] & 0x80U) return COAX_WS_ERR_PROTOCOL; /* MSB must be 0 */
                 p->payload_len = coax_read_be64(p->hdr_tmp);
                 if (p->payload_len > p->max_frame_size ||
-                    p->msg_len + p->payload_len > p->max_frame_size) {
+                    p->msg_len > p->max_frame_size ||
+                    p->payload_len > (uint64_t)(p->max_frame_size - p->msg_len)) {
                     return COAX_WS_ERR_TOO_LARGE;
                 }
                 p->hdr_pos = 0;
@@ -529,6 +539,7 @@ coax_buf_t *coax_ws_frame_buf(uint8_t opcode, const void *payload, uint32_t len)
         hdr_len = 10;
     }
 
+    if (len > UINT32_MAX - hdr_len) return NULL;
     coax_buf_t *buf = coax_buf_alloc(hdr_len + len);
     if (!buf) return NULL;
 

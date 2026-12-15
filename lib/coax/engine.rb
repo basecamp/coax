@@ -28,6 +28,7 @@ module Coax
       @workers = []
       @ractor_pool = nil
       @dispatcher = nil
+      @beat_thread = nil
       @running = false
       @seed = 1
       @hibernated_count = 0
@@ -55,6 +56,11 @@ module Coax
         Thread.current.name = "coax-dispatcher"
         dispatcher_loop
       end
+
+      @beat_thread = Thread.new do
+        Thread.current.name = "coax-beat"
+        beat_loop
+      end
       self
     end
 
@@ -72,6 +78,9 @@ module Coax
       @reactor.stop
       @dispatcher&.join(2)
       @dispatcher = nil
+      @beat_thread&.wakeup rescue nil
+      @beat_thread&.join(2)
+      @beat_thread = nil
 
       @config.worker_threads.times { @work_queue.push(:shutdown) }
       @workers.each { |w| w.join(2) }
@@ -96,10 +105,12 @@ module Coax
       upgrade = env["HTTP_UPGRADE"]
       connection = env["HTTP_CONNECTION"]
       ws_key = env["HTTP_SEC_WEBSOCKET_KEY"]
+      ws_ver = env["HTTP_SEC_WEBSOCKET_VERSION"]
 
       unless upgrade && upgrade.casecmp?("websocket") &&
              Coax::Native.ws_header_has_token?(connection, "upgrade") &&
-             ws_key && !ws_key.empty?
+             ws_key && !ws_key.empty? &&
+             (ws_ver.nil? || ws_ver == "13")
         return [400, { "content-type" => "text/plain" }, ["Bad WebSocket Upgrade Request"]]
       end
 
@@ -332,18 +343,43 @@ module Coax
 
       record.capture_identifiers_from!(conn_obj)
 
+      # Retain connection object (with stripped env) if subclass overrides `beat`
+      # (e.g. Campfire's periodic session-revocation check).
+      if overrides_beat?(record.connection_class)
+        record.beat_connection = conn_obj
+      end
+
       # Tier 1: Strip Rack env / Request / Cookies immediately after connect!
       record.strip_env! if @config.strip_env
 
       # Send bog-standard ActionCable welcome frame
       record.transmit(type: "welcome")
+
+      # Open the auth gate and replay any frames pipelined after HTTP 101
+      buffered = record.mark_connected!
+      buffered.each { |raw_json| process_authenticated_message(record, raw_json) }
     ensure
       @reactor.handshake_done
     end
 
     def handle_message(conn_id, raw_json)
       record = @conn_mutex.synchronize { @connections[conn_id] }
-      return unless record && !record.closed?
+      return unless record
+
+      case record.gate_incoming_message(raw_json)
+      when :closed, :buffered
+        return
+      when :overflow
+        record.close(reason: "unauthorized", reconnect: false)
+        return
+      when :ready
+        process_authenticated_message(record, raw_json)
+      end
+    end
+
+    def process_authenticated_message(record, raw_json)
+      return if record.closed?
+      conn_id = record.conn_id
 
       msg = JSON.parse(raw_json)
       return unless msg.is_a?(Hash)
@@ -375,7 +411,11 @@ module Coax
           pref = klass.respond_to?(:coax_ractor_safe?) ? klass.coax_ractor_safe? : nil
           use_ractor = pref.nil? ? @config.ractor_default_channels : (pref == true)
           if use_ractor
-            @ractor_pool.dispatch(conn_id, klass.name, identifier, data, record.identifiers)
+            parsed_data = JSON.parse(data)
+            action = parsed_data.is_a?(Hash) ? (parsed_data["action"] || "receive") : nil
+            if action.is_a?(String) && klass.respond_to?(:coax_processable_action?) && klass.coax_processable_action?(action)
+              @ractor_pool.dispatch(conn_id, klass.name, identifier, data, record.identifiers, action)
+            end
           else
             @channel_runtime.perform_message(record, identifier, data, server: record.server)
           end
@@ -419,6 +459,33 @@ module Coax
       true
     end
 
+    def overrides_beat?(klass)
+      return false unless klass.method_defined?(:beat)
+      owner = klass.instance_method(:beat).owner
+      return false if defined?(ActionCable::Connection::Base) && owner == ActionCable::Connection::Base
+      return false if owner == Coax::ConnectionExtensions || owner == Coax::ConnectionBase
+      true
+    end
+
+    def beat_loop
+      interval = [@config.heartbeat_interval_ms.to_f / 1000.0, 0.2].max
+      while @running
+        sleep interval
+        break unless @running
+
+        beat_records = @conn_mutex.synchronize do
+          @connections.values.select { |r| r.beat_connection && !r.closed? }
+        end
+        beat_records.each do |rec|
+          begin
+            rec.beat_connection.beat
+          rescue StandardError
+            nil
+          end
+        end
+      end
+    end
+
     def remove_pinned_listener(conn_id, stream, identifier)
       @pinned_mutex.synchronize do
         list = @pinned_listeners[stream]
@@ -451,19 +518,20 @@ module Coax
       return true if cfg.respond_to?(:disable_request_forgery_protection) && cfg.disable_request_forgery_protection
 
       origin = env["HTTP_ORIGIN"]
-      return true if origin.nil? || origin.empty?
+      return false if origin.nil? || origin.empty?
+
+      proto = (env["HTTPS"] == "on" || env["rack.url_scheme"] == "https") ? "https" : "http"
+      allow_same = cfg.respond_to?(:allow_same_origin_as_host) ? cfg.allow_same_origin_as_host : true
+      if allow_same && env["HTTP_HOST"] && origin == "#{proto}://#{env['HTTP_HOST']}"
+        return true
+      end
 
       allowed = cfg.respond_to?(:allowed_request_origins) ? cfg.allowed_request_origins : nil
       if allowed
-        Array(allowed).any? do |pattern|
-          pattern.is_a?(Regexp) ? pattern.match?(origin) : (pattern.to_s == origin)
-        end
-      else
-        scheme = env["HTTP_X_FORWARDED_PROTO"] || env["rack.url_scheme"] || "http"
-        host = env["HTTP_X_FORWARDED_HOST"] || env["HTTP_HOST"]
-        return true unless host
-        origin == "#{scheme}://#{host}"
+        return Array(allowed).any? { |pattern| pattern === origin }
       end
+
+      false
     end
 
     def log_warn(msg)

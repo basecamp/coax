@@ -69,6 +69,7 @@ struct coax_reactor {
     coax_cond_t evt_cv;
     coax_event_t *evt_head;
     coax_event_t *evt_tail;
+    uint32_t evt_count;
     bool evt_shutdown;
 
     /* Stats snapshot (protected by stats_mu) */
@@ -76,9 +77,18 @@ struct coax_reactor {
     coax_stats_t stats;
 };
 
+#define COAX_MAX_PENDING_EVENTS 65536U
+
 static void reactor_push_event(coax_reactor_t *r, coax_event_type_t type,
                                uint64_t conn_id, uint16_t close_code,
                                const void *data, uint32_t len) {
+    coax_mutex_lock(&r->evt_mu);
+    if (type == COAX_EVT_MESSAGE && r->evt_count >= COAX_MAX_PENDING_EVENTS) {
+        coax_mutex_unlock(&r->evt_mu);
+        return;
+    }
+    coax_mutex_unlock(&r->evt_mu);
+
     coax_event_t *e = (coax_event_t *)calloc(1, sizeof(*e));
     if (!e) return;
     e->type = type;
@@ -99,6 +109,7 @@ static void reactor_push_event(coax_reactor_t *r, coax_event_type_t type,
         r->evt_head = e;
     }
     r->evt_tail = e;
+    r->evt_count++;
     coax_cond_signal(&r->evt_cv);
     coax_mutex_unlock(&r->evt_mu);
 }
@@ -848,6 +859,7 @@ bool coax_reactor_pop_event(coax_reactor_t *r, coax_event_t *out, uint32_t timeo
     coax_event_t *e = r->evt_head;
     r->evt_head = e->next;
     if (!r->evt_head) r->evt_tail = NULL;
+    if (r->evt_count > 0) r->evt_count--;
     coax_mutex_unlock(&r->evt_mu);
 
     *out = *e;

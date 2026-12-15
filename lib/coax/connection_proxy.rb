@@ -43,9 +43,11 @@ module Coax
   # Lightweight connection record implementing ActionCable::Connection::Base semantics
   # with Tier 1 automatic Rack `env` stripping after `connect` finishes.
   class ConnectionRecord
+    MAX_PRE_AUTH_BUFFER = 64
+
     attr_reader :conn_id, :connection_class, :identifiers, :protocol, :server
     attr_reader :pinned_channels, :hibernated_identifiers
-    attr_accessor :env_stripped
+    attr_accessor :env_stripped, :beat_connection
 
     def initialize(conn_id:, engine:, connection_class:, env:, protocol:, server: nil)
       @conn_id = conn_id
@@ -58,7 +60,40 @@ module Coax
       @pinned_channels = {}       # identifier_str => channel instance (stateful/custom callback)
       @hibernated_identifiers = {} # identifier_str => channel_class (dehydrated!)
       @env_stripped = false
+      @beat_connection = nil
+      @state_mutex = Mutex.new
+      @connected = false
       @closed = false
+      @pre_auth_buffer = []
+    end
+
+    def connected?
+      @state_mutex.synchronize { @connected }
+    end
+
+    # Buffer frames that arrive before Connection#connect finishes authorization.
+    # Returns :ready, :buffered, :overflow, or :closed.
+    def gate_incoming_message(raw_json)
+      @state_mutex.synchronize do
+        return :closed if @closed
+        return :ready if @connected
+        if @pre_auth_buffer.size >= MAX_PRE_AUTH_BUFFER
+          return :overflow
+        end
+        @pre_auth_buffer << raw_json
+        :buffered
+      end
+    end
+
+    # Marks connection authenticated after connect succeeds and returns any buffered frames.
+    def mark_connected!
+      @state_mutex.synchronize do
+        return [] if @closed
+        @connected = true
+        buf = @pre_auth_buffer
+        @pre_auth_buffer = nil
+        buf || []
+      end
     end
 
     def env
@@ -95,20 +130,29 @@ module Coax
     end
 
     def close(reason: nil, reconnect: true)
-      return if @closed
-      if reason
-        transmit(type: "disconnect", reason: reason, reconnect: reconnect)
+      already_closed = @state_mutex.synchronize do
+        next true if @closed
+        @closed = true
+        @pre_auth_buffer = nil
+        false
       end
-      @closed = true
+      return if already_closed
+      if reason
+        json = JSON.generate(type: "disconnect", reason: reason, reconnect: reconnect)
+        @engine.send_text(@conn_id, json)
+      end
       @engine.close_conn(@conn_id, 1001, reason.to_s)
     end
 
     def closed?
-      @closed
+      @state_mutex.synchronize { @closed }
     end
 
     def mark_closed!
-      @closed = true
+      @state_mutex.synchronize do
+        @closed = true
+        @pre_auth_buffer = nil
+      end
     end
 
     def all_channels_hibernated?
