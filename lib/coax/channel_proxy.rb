@@ -48,7 +48,8 @@ module Coax
 
       return :already_subscribed if record.subscribed?(identifier_str)
 
-      limit = @config.max_subscriptions_per_connection.to_i
+      raw_limit = @config.max_subscriptions_per_connection
+      limit = (raw_limit.is_a?(Numeric) && raw_limit.finite?) ? raw_limit.to_i : 0
       if limit > 0 && record.subscription_limit_reached?(identifier_str, limit)
         logger = @config.logger
         logger.warn("[Coax] Subscription limit (#{limit}) reached for connection #{record.conn_id}") if logger && logger.respond_to?(:warn)

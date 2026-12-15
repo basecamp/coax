@@ -92,15 +92,15 @@ But the config can be manually tuned too if needed:
 # config/initializers/coax.rb
 Coax.configure do |config|
   config.worker_threads = 4
-  config.heartbeat_interval_ms = 3_000
-  config.max_write_queue_bytes = 512 * 1024
-  config.max_connects_per_sec = 500.0      # 0.0 = unlimited
-  config.max_subscribes_per_sec = 2_000.0  # 0.0 = unlimited
+  config.heartbeat_interval = 3.seconds
+  config.max_write_queue_bytes = 512.kilobytes
+  config.max_connects_per_sec = 500.0      # 0.0 or Float::INFINITY = unlimited
+  config.max_subscribes_per_sec = 2_000.0  # 0.0 or Float::INFINITY = unlimited
   config.max_pending_handshakes = 10_000
-  config.drain_timeout = 10                # seconds
+  config.drain_timeout = 10.seconds
   config.hibernation = true
   config.strip_env = true
-  config.ractor_workers = Etc.nprocessors # default: 0 (disabled)
+  config.ractor_workers = Etc.nprocessors  # default: 0 (disabled)
 end
 ```
 

@@ -132,4 +132,56 @@ class TestAutoConfiguration < Minitest::Test
   ensure
     eng&.stop
   end
+
+  def test_float_infinity_means_unlimited_across_limits
+    cfg = Coax::Configuration.new
+    cfg.max_connects_per_sec = Float::INFINITY
+    cfg.max_subscribes_per_sec = Float::INFINITY
+    cfg.max_pending_handshakes = Float::INFINITY
+    cfg.max_subscriptions_per_connection = Float::INFINITY
+    cfg.max_pending_events = Float::INFINITY
+    cfg.max_write_queue_bytes = Float::INFINITY
+    cfg.max_frame_size = Float::INFINITY
+    cfg.max_pending_messages_per_connection = Float::INFINITY
+    cfg.max_pending_bytes_per_connection = Float::INFINITY
+    cfg.max_pre_auth_messages = Float::INFINITY
+
+    opts = cfg.to_reactor_options
+    assert_equal 0.0, opts[:max_connects_per_sec]
+    assert_equal 0.0, opts[:max_subscribes_per_sec]
+    assert_equal 0xFFFF_FFFF, opts[:max_pending_handshakes]
+    assert_equal 0xFFFF_FFFF, opts[:max_subscriptions_per_connection]
+    assert_equal 0xFFFF_FFFF, opts[:max_pending_events]
+    assert_equal 0xFFFF_FFFF, opts[:max_write_queue_bytes]
+    assert_equal 0xFFFF_FFFF, opts[:max_frame_size]
+
+    # Engine boots, admits a connection, and handles messages without FloatDomainError
+    eng = Coax::Engine.new(cfg).start
+    s_srv, s_cli = UNIXSocket.pair
+    conn_id = eng.attach_socket(s_srv, connection_class: OriginTestConn)
+    refute_nil conn_id
+    s_cli.close
+  ensure
+    eng&.stop
+  end
+
+  def test_duration_and_byte_helpers_in_configuration
+    cfg = Coax::Configuration.new
+    cfg.heartbeat_interval = 3.0.seconds
+    cfg.drain_timeout = 5.minutes
+    cfg.max_write_queue_bytes = 512.kilobytes
+    cfg.max_frame_size = 1.megabyte
+    cfg.max_pending_bytes_per_connection = 4.megabytes
+
+    assert_equal 3_000, cfg.heartbeat_interval_ms
+    assert_equal 3.0, cfg.heartbeat_interval
+    assert_equal 300, cfg.drain_timeout.to_i
+    assert_equal 524_288, cfg.max_write_queue_bytes
+    assert_equal 1_048_576, cfg.max_frame_size
+    assert_equal 4_194_304, cfg.max_pending_bytes_per_connection
+
+    # heartbeat_interval_ms also accepts an ActiveSupport::Duration directly
+    cfg.heartbeat_interval_ms = 2.5.seconds
+    assert_equal 2_500, cfg.heartbeat_interval_ms
+  end
 end

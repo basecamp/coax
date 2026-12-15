@@ -1,6 +1,12 @@
 # frozen_string_literal: true
 
 require "etc"
+begin
+  require "active_support/core_ext/numeric/bytes"
+  require "active_support/core_ext/numeric/time"
+rescue LoadError
+  # Optional when running standalone without ActiveSupport
+end
 
 module Coax
   class Configuration
@@ -33,8 +39,25 @@ module Coax
     OPTION_NAMES.each do |name|
       define_method(:"#{name}=") do |val|
         @explicit[name] = true
+        if name == :heartbeat_interval_ms && duration?(val)
+          val = val.in_milliseconds.round
+        end
         instance_variable_set(:"@#{name}", val)
       end
+    end
+
+    def heartbeat_interval
+      @heartbeat_interval_ms / 1000.0
+    end
+
+    def heartbeat_interval=(val)
+      @explicit[:heartbeat_interval_ms] = true
+      @heartbeat_interval_ms =
+        if duration?(val)
+          val.in_milliseconds.round
+        else
+          (val.to_f * 1000).round
+        end
     end
 
     def initialize
@@ -188,18 +211,37 @@ module Coax
     def to_reactor_options
       {
         io_threads: @io_threads,
-        max_write_queue_bytes: @max_write_queue_bytes,
-        max_frame_size: @max_frame_size,
-        heartbeat_interval_ms: @heartbeat_interval_ms,
-        max_connects_per_sec: @max_connects_per_sec.to_f,
-        max_subscribes_per_sec: @max_subscribes_per_sec.to_f,
-        max_pending_handshakes: @max_pending_handshakes,
-        max_subscriptions_per_connection: @max_subscriptions_per_connection,
-        max_pending_events: @max_pending_events
+        max_write_queue_bytes: normalize_uint32_limit(@max_write_queue_bytes),
+        max_frame_size: normalize_uint32_limit(@max_frame_size),
+        heartbeat_interval_ms: @heartbeat_interval_ms.to_i,
+        max_connects_per_sec: normalize_rate(@max_connects_per_sec),
+        max_subscribes_per_sec: normalize_rate(@max_subscribes_per_sec),
+        max_pending_handshakes: normalize_uint32_limit(@max_pending_handshakes),
+        max_subscriptions_per_connection: normalize_uint32_limit(@max_subscriptions_per_connection),
+        max_pending_events: normalize_uint32_limit(@max_pending_events)
       }
     end
 
     private
+
+    def duration?(val)
+      defined?(ActiveSupport::Duration) && val.is_a?(ActiveSupport::Duration)
+    end
+
+    def unlimited?(val)
+      val == Float::INFINITY || (val.respond_to?(:infinite?) && val.infinite? == 1)
+    end
+
+    def normalize_rate(val)
+      return 0.0 if val.nil? || unlimited?(val)
+      f = val.to_f
+      f > 0.0 ? f : 0.0
+    end
+
+    def normalize_uint32_limit(val)
+      return 0xFFFF_FFFF if unlimited?(val)
+      val.to_i
+    end
 
     def detect_cpu_count
       [Etc.nprocessors, 1].max

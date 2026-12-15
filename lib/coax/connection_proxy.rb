@@ -69,9 +69,9 @@ module Coax
       @connect_in_flight = false
       @connected = false
       @closed = false
-      @max_pre_auth_messages = max_pre_auth_messages.to_i > 0 ? max_pre_auth_messages.to_i : MAX_PRE_AUTH_BUFFER
-      @max_pending_messages = max_pending_messages.to_i > 0 ? max_pending_messages.to_i : 128
-      @max_pending_bytes = max_pending_bytes.to_i > 0 ? max_pending_bytes.to_i : (4 * 1024 * 1024)
+      @max_pre_auth_messages = normalize_limit(max_pre_auth_messages, MAX_PRE_AUTH_BUFFER)
+      @max_pending_messages = normalize_limit(max_pending_messages, 128)
+      @max_pending_bytes = normalize_limit(max_pending_bytes, 4 * 1024 * 1024)
       @pending_messages = 0
       @pending_bytes = 0
       @pre_auth_buffer = []
@@ -352,6 +352,12 @@ module Coax
           @identifiers[name] = conn.instance_variable_get(ivar)
         end
       end
+    end
+
+    def normalize_limit(val, default)
+      return Float::INFINITY if val == Float::INFINITY || (val.respond_to?(:infinite?) && val.infinite? == 1)
+      n = val.to_i
+      n > 0 ? n : default
     end
   end
 end
