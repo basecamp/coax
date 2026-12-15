@@ -377,7 +377,8 @@ static void test_broadcast_slow_consumer_and_epipe_no_uaf(void) {
 
     /* Wait for slow consumers + broken pipes to be evicted and healthy peers to finish receiving */
     int closes = 0;
-    for (int t = 0; t < 200; t++) {
+    const size_t min_healthy_bytes = 2 * 60 * 1500;
+    for (int t = 0; t < 400; t++) {
         for (int k = 0; k < 2; k++) {
             ssize_t nr;
             while ((nr = recv(sv[4 + k][1], drain_buf, sizeof(drain_buf), 0)) > 0) {
@@ -388,14 +389,14 @@ static void test_broadcast_slow_consumer_and_epipe_no_uaf(void) {
             if (evt.type == COAX_EVT_CLOSE) closes++;
             coax_event_free_data(&evt);
         }
-        if (closes >= 4) break;
+        if (closes >= 4 && healthy_bytes >= min_healthy_bytes) break;
     }
 
     coax_stats_t st;
     coax_reactor_get_stats(r, &st);
     assert(closes >= 4);
     assert(st.slow_consumer_drops > 0);
-    assert(healthy_bytes > 60 * 1500);
+    assert(healthy_bytes >= min_healthy_bytes);
 
     close(sv[2][1]);
     close(sv[3][1]);
@@ -425,8 +426,6 @@ static void *churn_worker(void *arg) {
             coax_stats_t st;
             coax_reactor_get_stats(a->r, &st);
             coax_reactor_close_conn(a->r, cid, 1000, NULL, 0);
-        } else {
-            close(sv[0]);
         }
         close(sv[1]);
     }
@@ -465,6 +464,130 @@ static void test_multishard_concurrent_churn_and_shutdown(void) {
 #endif
 }
 
+static void test_ws_header_no_eager_allocation(void) {
+    coax_ws_parser_t p;
+    coax_ws_parser_init(&p, 1024 * 1024);
+
+    /* 14-byte masked binary frame header claiming 1 MiB payload, with 0 payload bytes sent */
+    uint8_t hdr[14] = {
+        0x82, 0xFF,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x10, 0x00, 0x00, /* 1 MiB */
+        0x11, 0x22, 0x33, 0x44
+    };
+    assert(coax_ws_parser_feed(&p, hdr, sizeof(hdr), NULL, NULL) == COAX_WS_OK);
+    assert(p.msg_buf == NULL);
+    assert(p.msg_cap == 0);
+
+    /* Send 100 payload bytes -> buffer grows lazily, NOT to 1 MiB */
+    uint8_t chunk[100];
+    memset(chunk, 'A', sizeof(chunk));
+    assert(coax_ws_parser_feed(&p, chunk, sizeof(chunk), NULL, NULL) == COAX_WS_OK);
+    assert(p.msg_buf != NULL);
+    assert(p.msg_len == 100);
+    assert(p.msg_cap < 4096);
+    coax_ws_parser_destroy(&p);
+
+    /* Oversized frame (> max_frame_size) is still rejected immediately on header */
+    coax_ws_parser_init(&p, 1024 * 1024);
+    uint8_t too_big[14] = {
+        0x82, 0xFF,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x10, 0x00, 0x01, /* 1 MiB + 1 */
+        0x11, 0x22, 0x33, 0x44
+    };
+    assert(coax_ws_parser_feed(&p, too_big, sizeof(too_big), NULL, NULL) == COAX_WS_ERR_TOO_LARGE);
+    assert(p.msg_buf == NULL);
+    coax_ws_parser_destroy(&p);
+    printf("  [PASS] test_ws_header_no_eager_allocation\n");
+}
+
+static void test_close_followed_by_large_header_no_leak(void) {
+#ifndef _WIN32
+    coax_reactor_config_t cfg = {
+        .io_threads = 1,
+        .max_write_queue_bytes = 65536,
+        .max_frame_size = 1024 * 1024,
+        .heartbeat_interval_ms = 60000
+    };
+    coax_reactor_t *r = coax_reactor_create(&cfg);
+    assert(r != NULL);
+    assert(coax_reactor_start(r) == 0);
+
+    /* Attack packet: masked CLOSE frame (6 bytes) + 1 MiB binary header (14 bytes) + 32 payload bytes */
+    uint8_t pkt[6 + 14 + 32];
+    uint8_t close_hdr[6] = { 0x88, 0x80, 0x01, 0x02, 0x03, 0x04 };
+    uint8_t big_hdr[14] = {
+        0x82, 0xFF,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x10, 0x00, 0x00, /* 1 MiB */
+        0xAA, 0xBB, 0xCC, 0xDD
+    };
+    memcpy(pkt, close_hdr, 6);
+    memcpy(pkt + 6, big_hdr, 14);
+    memset(pkt + 20, 0x42, 32);
+
+    /* Repeat across slot reuse so any leaked msg_buf is overwritten & caught by LSan/ASan */
+    for (int iter = 0; iter < 5; iter++) {
+        int sv[2];
+        assert(socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0);
+        uint64_t cid = coax_reactor_add_conn(r, sv[0], NULL);
+        assert(cid > 0);
+        assert(send(sv[1], pkt, sizeof(pkt), 0) == (ssize_t)sizeof(pkt));
+
+        coax_event_t evt;
+        bool got_close = false;
+        for (int i = 0; i < 4 && !got_close; i++) {
+            if (coax_reactor_pop_event(r, &evt, 1000)) {
+                if (evt.type == COAX_EVT_CLOSE) got_close = true;
+                coax_event_free_data(&evt);
+            }
+        }
+        assert(got_close);
+        close(sv[1]);
+    }
+
+    coax_reactor_stop(r);
+    coax_reactor_destroy(r);
+    printf("  [PASS] test_close_followed_by_large_header_no_leak\n");
+#endif
+}
+
+static void *add_conn_race_worker(void *arg) {
+#ifndef _WIN32
+    coax_reactor_t *r = (coax_reactor_t *)arg;
+    for (int i = 0; i < 30; i++) {
+        int sv[2];
+        if (socketpair(AF_UNIX, SOCK_STREAM, 0, sv) != 0) continue;
+        coax_reactor_add_conn(r, sv[0], NULL);
+        close(sv[1]);
+    }
+#else
+    (void)arg;
+#endif
+    return NULL;
+}
+
+static void test_add_conn_racing_stop_no_deadlock(void) {
+#ifndef _WIN32
+    for (int round = 0; round < 5; round++) {
+        coax_reactor_config_t cfg = { .io_threads = 2, .heartbeat_interval_ms = 60000 };
+        coax_reactor_t *r = coax_reactor_create(&cfg);
+        assert(r != NULL);
+        assert(coax_reactor_start(r) == 0);
+
+        coax_thread_t t1, t2;
+        assert(coax_thread_create(&t1, add_conn_race_worker, r) == 0);
+        assert(coax_thread_create(&t2, add_conn_race_worker, r) == 0);
+
+        /* Stop reactor right in the middle of concurrent add_conn calls */
+        coax_reactor_stop(r);
+
+        coax_thread_join(t1);
+        coax_thread_join(t2);
+        coax_reactor_destroy(r);
+    }
+    printf("  [PASS] test_add_conn_racing_stop_no_deadlock\n");
+#endif
+}
+
 int main(void) {
     printf("Running Coax C11 unit tests...\n");
     test_ws_accept_key();
@@ -475,6 +598,9 @@ int main(void) {
     test_conn_sub_cap_no_uint16_overflow();
     test_broadcast_slow_consumer_and_epipe_no_uaf();
     test_multishard_concurrent_churn_and_shutdown();
+    test_ws_header_no_eager_allocation();
+    test_close_followed_by_large_header_no_leak();
+    test_add_conn_racing_stop_no_deadlock();
     printf("All C11 tests passed!\n");
     return 0;
 }

@@ -304,6 +304,7 @@ void coax_ws_parser_destroy(coax_ws_parser_t *p) {
     p->msg_buf = NULL;
     p->msg_len = 0;
     p->msg_cap = 0;
+    p->state = COAX_WSP_CLOSED;
 }
 
 static bool ws_ensure_msg_cap(coax_ws_parser_t *p, size_t needed) {
@@ -361,6 +362,7 @@ static coax_ws_err_t ws_finish_frame(coax_ws_parser_t *p, const coax_ws_callback
             }
             if (cb && cb->on_close) cb->on_close(ctx, code, reason, reason_len);
         }
+        if (p->state == COAX_WSP_CLOSED) return COAX_WS_OK;
         p->ctrl_len = 0;
         p->state = COAX_WSP_HDR0;
         return COAX_WS_OK;
@@ -376,6 +378,7 @@ static coax_ws_err_t ws_finish_frame(coax_ws_parser_t *p, const coax_ws_callback
         if (cb && cb->on_message) {
             cb->on_message(ctx, msg_op, p->msg_buf, p->msg_len);
         }
+        if (p->state == COAX_WSP_CLOSED) return COAX_WS_OK;
         ws_release_msg_buf(p);
         p->frag_opcode = 0;
         p->utf8_state = UTF8_ACCEPT;
@@ -393,6 +396,7 @@ coax_ws_err_t coax_ws_parser_feed(coax_ws_parser_t *p, const uint8_t *data, size
                                   const coax_ws_callbacks_t *cb, void *ctx) {
     size_t i = 0;
     while (i < len) {
+        if (p->state == COAX_WSP_CLOSED) return COAX_WS_OK;
         switch ((coax_ws_state_t)p->state) {
         case COAX_WSP_HDR0: {
             uint8_t b = data[i++];
@@ -479,8 +483,11 @@ coax_ws_err_t coax_ws_parser_feed(coax_ws_parser_t *p, const uint8_t *data, size
                     if (err != COAX_WS_OK) return err;
                 } else {
                     if (!ws_is_control(p->opcode)) {
-                        size_t needed = p->msg_len + (size_t)p->payload_len;
-                        if (!ws_ensure_msg_cap(p, needed)) return COAX_WS_ERR_TOO_LARGE;
+                        if (p->payload_len > p->max_frame_size ||
+                            p->msg_len > p->max_frame_size ||
+                            p->payload_len > (uint64_t)(p->max_frame_size - p->msg_len)) {
+                            return COAX_WS_ERR_TOO_LARGE;
+                        }
                     }
                     p->state = COAX_WSP_PAYLOAD;
                 }
@@ -497,6 +504,7 @@ coax_ws_err_t coax_ws_parser_feed(coax_ws_parser_t *p, const uint8_t *data, size
                 coax_ws_unmask(p->ctrl_buf + p->ctrl_len, take, p->mask, p->payload_read);
                 p->ctrl_len += (uint8_t)take;
             } else {
+                if (!ws_ensure_msg_cap(p, p->msg_len + take)) return COAX_WS_ERR_TOO_LARGE;
                 uint8_t *dst = p->msg_buf + p->msg_len;
                 memcpy(dst, data + i, take);
                 coax_ws_unmask(dst, take, p->mask, p->payload_read);
@@ -520,6 +528,8 @@ coax_ws_err_t coax_ws_parser_feed(coax_ws_parser_t *p, const uint8_t *data, size
             }
             break;
         }
+        case COAX_WSP_CLOSED:
+            return COAX_WS_OK;
         }
     }
     return COAX_WS_OK;

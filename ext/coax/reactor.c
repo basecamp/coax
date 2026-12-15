@@ -50,8 +50,11 @@ typedef struct coax_shard {
     coax_poller_t *poller;
     coax_wakeup_t wakeup;
     coax_thread_t thread;
+    bool initialized;
+    bool wakeup_ready;
     bool thread_started;
     bool running;
+    bool accepting;
 
     /* Owned exclusively by this shard's I/O thread (zero cross-shard contention!) */
     coax_conn_pool_t pool;
@@ -656,6 +659,24 @@ static void *shard_thread_main(void *arg) {
 
 /* ---- Public API ---- */
 
+static bool shard_push_cmd_if_accepting(coax_shard_t *s, coax_cmd_t *cmd) {
+    coax_mutex_lock(&s->cmd_mu);
+    if (!s->accepting) {
+        coax_mutex_unlock(&s->cmd_mu);
+        return false;
+    }
+    cmd->next = NULL;
+    if (s->cmd_tail) {
+        s->cmd_tail->next = cmd;
+    } else {
+        s->cmd_head = cmd;
+    }
+    s->cmd_tail = cmd;
+    coax_mutex_unlock(&s->cmd_mu);
+    coax_wakeup_signal(&s->wakeup);
+    return true;
+}
+
 static void shard_push_cmd(coax_shard_t *s, coax_cmd_t *cmd) {
     coax_mutex_lock(&s->cmd_mu);
     cmd->next = NULL;
@@ -707,15 +728,25 @@ coax_reactor_t *coax_reactor_create(const coax_reactor_config_t *cfg) {
         s->idx = (uint8_t)i;
         s->parent = r;
         s->poller = coax_poller_create();
-        if (!s->poller || coax_wakeup_init(&s->wakeup) != 0) {
+        if (!s->poller) {
             coax_reactor_destroy(r);
             return NULL;
         }
+        if (coax_wakeup_init(&s->wakeup) != 0) {
+            coax_reactor_destroy(r);
+            return NULL;
+        }
+        s->wakeup_ready = true;
         coax_conn_pool_init(&s->pool, r->cfg.max_write_queue_bytes, r->cfg.max_frame_size);
-        coax_pubsub_init(&s->pubsub);
+        if (coax_pubsub_init(&s->pubsub) != 0) {
+            coax_conn_pool_destroy(&s->pool);
+            coax_reactor_destroy(r);
+            return NULL;
+        }
         s->pubsub.max_subs_per_conn = r->cfg.max_subscriptions_per_connection;
         coax_mutex_init(&s->cmd_mu);
         coax_mutex_init(&s->stats_mu);
+        s->initialized = true;
         coax_poller_add(s->poller, s->wakeup.read_fd, COAX_WAKEUP_UDATA, COAX_EV_READ);
     }
     return r;
@@ -726,6 +757,11 @@ int coax_reactor_start(coax_reactor_t *r) {
     coax_mutex_lock(&r->evt_mu);
     r->evt_shutdown = false;
     coax_mutex_unlock(&r->evt_mu);
+    for (uint32_t i = 0; i < r->shard_count; i++) {
+        coax_mutex_lock(&r->shards[i].cmd_mu);
+        r->shards[i].accepting = true;
+        coax_mutex_unlock(&r->shards[i].cmd_mu);
+    }
     coax_atomic_store(&r->started, 1);
     for (uint32_t i = 0; i < r->shard_count; i++) {
         r->shards[i].running = true;
@@ -743,11 +779,23 @@ void coax_reactor_stop(coax_reactor_t *r) {
     if (!r || !coax_atomic_load(&r->started)) return;
     coax_atomic_store(&r->started, 0);
     for (uint32_t i = 0; i < r->shard_count; i++) {
-        if (!r->shards[i].thread_started) continue;
-        coax_cmd_t *cmd = (coax_cmd_t *)calloc(1, sizeof(*cmd));
+        coax_shard_t *s = &r->shards[i];
+        coax_cmd_t *cmd = s->thread_started ? (coax_cmd_t *)calloc(1, sizeof(*cmd)) : NULL;
+        coax_mutex_lock(&s->cmd_mu);
+        s->accepting = false;
         if (cmd) {
             cmd->type = CMD_STOP;
-            shard_push_cmd(&r->shards[i], cmd);
+            cmd->next = NULL;
+            if (s->cmd_tail) {
+                s->cmd_tail->next = cmd;
+            } else {
+                s->cmd_head = cmd;
+            }
+            s->cmd_tail = cmd;
+        }
+        coax_mutex_unlock(&s->cmd_mu);
+        if (s->thread_started) {
+            coax_wakeup_signal(&s->wakeup);
         }
     }
     for (uint32_t i = 0; i < r->shard_count; i++) {
@@ -771,22 +819,27 @@ void coax_reactor_destroy(coax_reactor_t *r) {
     if (r->shards) {
         for (uint32_t i = 0; i < r->shard_count; i++) {
             coax_shard_t *s = &r->shards[i];
-            coax_cmd_t *c = s->cmd_head;
-            while (c) {
-                coax_cmd_t *next = c->next;
-                coax_buf_unref(c->buf);
-                coax_buf_unref(c->buf2);
-                free(c->str1);
-                free(c->str2);
-                free(c);
-                c = next;
+            if (s->initialized) {
+                coax_cmd_t *c = s->cmd_head;
+                while (c) {
+                    coax_cmd_t *next = c->next;
+                    if (c->type == CMD_ADD_CONN && c->fd != COAX_INVALID_SOCK) {
+                        coax_sock_close(c->fd);
+                    }
+                    coax_buf_unref(c->buf);
+                    coax_buf_unref(c->buf2);
+                    free(c->str1);
+                    free(c->str2);
+                    free(c);
+                    c = next;
+                }
+                coax_pubsub_destroy(&s->pubsub);
+                coax_conn_pool_destroy(&s->pool);
+                coax_mutex_destroy(&s->cmd_mu);
+                coax_mutex_destroy(&s->stats_mu);
             }
-            coax_pubsub_destroy(&s->pubsub);
-            coax_conn_pool_destroy(&s->pool);
-            coax_wakeup_destroy(&s->wakeup);
+            if (s->wakeup_ready) coax_wakeup_destroy(&s->wakeup);
             if (s->poller) coax_poller_destroy(s->poller);
-            coax_mutex_destroy(&s->cmd_mu);
-            coax_mutex_destroy(&s->stats_mu);
         }
         free(r->shards);
     }
@@ -833,12 +886,18 @@ bool coax_reactor_take_subscribe_token(coax_reactor_t *r) {
 }
 
 uint64_t coax_reactor_add_conn(coax_reactor_t *r, coax_sock_t fd, coax_buf_t *initial_buf) {
-    if (!r || !coax_atomic_load(&r->started)) return 0;
+    if (!r || !coax_atomic_load(&r->started)) {
+        if (fd != COAX_INVALID_SOCK) coax_sock_close(fd);
+        return 0;
+    }
     uint32_t si = coax_atomic_inc(&r->next_shard) % r->shard_count;
     coax_shard_t *s = &r->shards[si];
 
     coax_cmd_t *cmd = (coax_cmd_t *)calloc(1, sizeof(*cmd));
-    if (!cmd) return 0;
+    if (!cmd) {
+        if (fd != COAX_INVALID_SOCK) coax_sock_close(fd);
+        return 0;
+    }
 
     coax_mutex_t mu;
     coax_cond_t cv;
@@ -855,7 +914,14 @@ uint64_t coax_reactor_add_conn(coax_reactor_t *r, coax_sock_t fd, coax_buf_t *in
     cmd->sync_cv = &cv;
     cmd->sync_done = &done;
 
-    shard_push_cmd(s, cmd);
+    if (!shard_push_cmd_if_accepting(s, cmd)) {
+        coax_buf_unref(cmd->buf);
+        free(cmd);
+        coax_cond_destroy(&cv);
+        coax_mutex_destroy(&mu);
+        if (fd != COAX_INVALID_SOCK) coax_sock_close(fd);
+        return 0;
+    }
 
     coax_mutex_lock(&mu);
     while (!done) {

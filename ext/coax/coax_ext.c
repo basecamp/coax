@@ -79,6 +79,13 @@ static VALUE rb_reactor_initialize(int argc, VALUE *argv, VALUE self) {
     if (!NIL_P(v = opt_fetch(opts, "max_subscriptions_per_connection")))cfg.max_subscriptions_per_connection = NUM2UINT(v);
     if (!NIL_P(v = opt_fetch(opts, "max_pending_events")))              cfg.max_pending_events = NUM2UINT(v);
 
+    coax_reactor_t *old = NULL;
+    TypedData_Get_Struct(self, coax_reactor_t, &coax_reactor_type, old);
+    if (old) {
+        RTYPEDDATA_DATA(self) = NULL;
+        coax_reactor_destroy(old);
+    }
+
     coax_reactor_t *r = coax_reactor_create(&cfg);
     if (!r) rb_raise(rb_eRuntimeError, "failed to create Coax native reactor");
     RTYPEDDATA_DATA(self) = r;
@@ -346,8 +353,8 @@ static VALUE rb_ws_handshake_response(int argc, VALUE *argv, VALUE self) {
 static VALUE rb_ws_header_has_token(VALUE self, VALUE vhdr, VALUE vtok) {
     if (NIL_P(vhdr)) return Qfalse;
     StringValue(vhdr);
-    StringValue(vtok);
-    bool ok = coax_ws_header_has_token(RSTRING_PTR(vhdr), (size_t)RSTRING_LEN(vhdr), RSTRING_PTR(vtok));
+    const char *tok = StringValueCStr(vtok);
+    bool ok = coax_ws_header_has_token(RSTRING_PTR(vhdr), (size_t)RSTRING_LEN(vhdr), tok);
     return ok ? Qtrue : Qfalse;
 }
 

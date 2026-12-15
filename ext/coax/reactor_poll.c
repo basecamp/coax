@@ -51,9 +51,10 @@ int coax_poller_add(coax_poller_t *p, coax_sock_t fd, uint64_t udata, uint8_t ev
     if (p->count == p->cap) {
         int new_cap = p->cap ? p->cap * 2 : 128;
         coax_pollfd_t *nf = (coax_pollfd_t *)realloc(p->fds, (size_t)new_cap * sizeof(coax_pollfd_t));
-        uint64_t *nu = (uint64_t *)realloc(p->udatas, (size_t)new_cap * sizeof(uint64_t));
-        if (!nf || !nu) return -1;
+        if (!nf) return -1;
         p->fds = nf;
+        uint64_t *nu = (uint64_t *)realloc(p->udatas, (size_t)new_cap * sizeof(uint64_t));
+        if (!nu) return -1;
         p->udatas = nu;
         p->cap = new_cap;
     }

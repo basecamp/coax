@@ -26,7 +26,8 @@ typedef enum {
     COAX_WSP_LEN16,
     COAX_WSP_LEN64,
     COAX_WSP_MASK,
-    COAX_WSP_PAYLOAD
+    COAX_WSP_PAYLOAD,
+    COAX_WSP_CLOSED
 } coax_ws_state_t;
 
 typedef struct coax_ws_parser coax_ws_parser_t;
