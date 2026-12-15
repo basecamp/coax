@@ -94,7 +94,8 @@ module Coax
                 method_obj = channel.method(action)
                 method_obj.arity == 0 ? channel.public_send(action) : channel.public_send(action, data)
               end
-            rescue StandardError
+            rescue StandardError => e
+              warn "[coax-ractor-diag] #{e.class}: #{e.message}"
               nil
             end
           end
