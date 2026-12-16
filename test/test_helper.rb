@@ -63,7 +63,7 @@ module WsTestHelper
     end
     payload = len > 0 ? sock.read(len) : +""
     [opcode, payload]
-  rescue Errno::ECONNRESET, IOError
+  rescue Errno::ECONNRESET, Errno::ECONNABORTED, IOError
     nil
   end
 
