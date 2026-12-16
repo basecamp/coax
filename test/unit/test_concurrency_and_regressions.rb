@@ -466,4 +466,62 @@ class ConcurrencyAndRegressionsTest < Minitest::Test
     c1&.close rescue nil
     engine&.stop
   end
+
+  def test_server_initiated_close_still_invokes_connection_disconnect
+    disconnected = Thread::Queue.new
+    conn_class = Class.new(Coax::ConnectionBase) do
+      identified_by :user_id
+      define_singleton_method(:q) { disconnected }
+
+      def connect
+        self.user_id = env["HTTP_X_USER_ID"]
+      end
+
+      def disconnect
+        self.class.q.push(user_id)
+      end
+    end
+
+    engine = make_engine(workers: 2, io_threads: 1)
+    s1, c1 = UNIXSocket.pair
+    engine.attach_socket(s1, connection_class: conn_class, env: { "HTTP_X_USER_ID" => "user_42" })
+    assert_equal "welcome", ws_read_json(c1, timeout: 2.0)["type"]
+
+    # Server-initiated disconnect via internal channel
+    engine.broadcast("action_cable/user_42", JSON.generate(type: "disconnect", reconnect: false))
+    assert_equal "disconnect", ws_read_json(c1, timeout: 2.0)["type"]
+
+    user_id = Timeout.timeout(2.0) { disconnected.pop }
+    assert_equal "user_42", user_id
+  ensure
+    c1&.close rescue nil
+    engine&.stop
+  end
+
+  def test_per_connection_fifo_order_for_coalesced_unsubscribe_and_resubscribe
+    engine = make_engine(workers: 4, io_threads: 1)
+    s1, c1 = UNIXSocket.pair
+    engine.attach_socket(s1, connection_class: Coax::ConnectionBase)
+    assert_equal "welcome", ws_read_json(c1, timeout: 2.0)["type"]
+
+    ident = JSON.generate(channel: FastChannel.name, room: "fifo")
+    send_masked_json(c1, command: "subscribe", identifier: ident)
+    assert_equal "confirm_subscription", ws_read_json(c1, timeout: 2.0)["type"]
+
+    unsub_frame = ws_client_frame(JSON.generate(command: "unsubscribe", identifier: ident))
+    sub_frame   = ws_client_frame(JSON.generate(command: "subscribe", identifier: ident))
+
+    10.times do |i|
+      # Coalesce unsubscribe + subscribe in one write to stress worker ordering
+      c1.write(unsub_frame + sub_frame)
+      reply = ws_read_json(c1, timeout: 2.0)
+      assert_equal "confirm_subscription", reply["type"], "Lost re-subscription on iteration #{i}"
+    end
+
+    engine.broadcast("room:fifo", JSON.generate(n: 99))
+    assert_equal({ "n" => 99 }, ws_read_json(c1, timeout: 2.0)["message"])
+  ensure
+    c1&.close rescue nil
+    engine&.stop
+  end
 end

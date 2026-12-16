@@ -15,10 +15,33 @@ module Coax
       @adapter = pubsub_adapter
       @mutex = Mutex.new
       @upstream_callbacks = {}
-      @stream_shard_counts = Hash.new(0)
+      @stream_shard_counts = {}
     end
 
-    attr_accessor :adapter
+    attr_reader :adapter
+
+    def adapter=(new_adapter)
+      @mutex.synchronize do
+        return if @adapter.equal?(new_adapter)
+        if @adapter && !async_adapter?
+          @upstream_callbacks.each do |stream, cb|
+            @adapter.unsubscribe(stream, cb) rescue nil
+          end
+        end
+        @upstream_callbacks.clear
+        @adapter = new_adapter
+        unless async_adapter?
+          @stream_shard_counts.each_key do |stream|
+            cb = ->(payload) {
+              json = payload.is_a?(String) ? payload : JSON.generate(payload)
+              @engine.broadcast_raw(stream, json)
+            }
+            @upstream_callbacks[stream] = cb
+            @adapter.subscribe(stream, cb)
+          end
+        end
+      end
+    end
 
     def async_adapter?
       return true if @adapter.nil?
@@ -50,7 +73,7 @@ module Coax
     def on_stream_activated(stream)
       return if async_adapter?
       @mutex.synchronize do
-        @stream_shard_counts[stream] += 1
+        @stream_shard_counts[stream] = @stream_shard_counts.fetch(stream, 0) + 1
         return if @upstream_callbacks.key?(stream)
         cb = ->(payload) {
           json = payload.is_a?(String) ? payload : JSON.generate(payload)
@@ -65,6 +88,7 @@ module Coax
     def on_stream_deactivated(stream)
       return if async_adapter?
       @mutex.synchronize do
+        return unless @stream_shard_counts.key?(stream)
         cnt = @stream_shard_counts[stream] - 1
         if cnt > 0
           @stream_shard_counts[stream] = cnt

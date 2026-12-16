@@ -31,7 +31,8 @@ module Coax
       @pinned_listeners = {} # stream => [{conn_id:, ident:, cb:, coder:}]
       @has_pinned_listeners = false
 
-      @work_queue = Thread::Queue.new
+      worker_count = [@config.worker_threads.to_i, 1].max
+      @worker_queues = Array.new(worker_count) { Thread::Queue.new }
       @workers = []
       @ractor_pool = nil
       @dispatcher = nil
@@ -53,10 +54,10 @@ module Coax
 
       @reactor.start
 
-      @config.worker_threads.times do |i|
-        @workers << Thread.new do
-          Thread.current.name = "coax-worker-#{i}"
-          worker_loop
+      @worker_queues.each_with_index do |queue, i|
+        @workers << Thread.new(queue, i) do |q, idx|
+          Thread.current.name = "coax-worker-#{idx}"
+          worker_loop(q)
         end
       end
 
@@ -90,7 +91,7 @@ module Coax
       @beat_thread&.join(2)
       @beat_thread = nil
 
-      @config.worker_threads.times { @work_queue.push(:shutdown) }
+      @worker_queues.each { |q| q.push(:shutdown) }
       @workers.each { |w| w.join(2) }
       @workers.clear
 
@@ -99,7 +100,10 @@ module Coax
 
       @adapter_bridge.shutdown
       @conn_mutex.synchronize { @connections.clear }
-      @pinned_mutex.synchronize { @pinned_listeners.clear }
+      @pinned_mutex.synchronize do
+        @pinned_listeners.clear
+        @has_pinned_listeners = false
+      end
     end
 
     def running?
@@ -182,7 +186,7 @@ module Coax
         return [-1, {}, []]
       end
 
-      @work_queue.push([:connect, record, server])
+      worker_queue_for(conn_id).push([:connect, record, server])
 
       [-1, {}, []]
     end
@@ -223,7 +227,7 @@ module Coax
         return nil
       end
 
-      @work_queue.push([:connect, record, server])
+      worker_queue_for(conn_id).push([:connect, record, server])
       conn_id
     end
 
@@ -332,13 +336,13 @@ module Coax
             bytes = data ? data.bytesize : 0
             case record.enqueue_pending_message!(bytes)
             when :ok
-              @work_queue.push([:message, conn_id, data, record, bytes])
+              worker_queue_for(conn_id).push([:message, conn_id, data, record, bytes])
             when :overflow
               log_warn("Per-connection message queue limit exceeded for connection #{conn_id}")
               close_conn(conn_id, 1008, "message queue exceeded")
             end
           when :close
-            @work_queue.push([:close, conn_id, close_code])
+            worker_queue_for(conn_id).push([:close, conn_id, close_code])
           when :stream_activated
             @adapter_bridge.on_stream_activated(data)
           when :stream_deactivated
@@ -350,8 +354,12 @@ module Coax
       end
     end
 
-    def worker_loop
-      while (job = @work_queue.pop)
+    def worker_queue_for(conn_id)
+      @worker_queues[(conn_id & 0xFFFFFFFF) % @worker_queues.size]
+    end
+
+    def worker_loop(queue)
+      while (job = queue.pop)
         break if job == :shutdown
 
         begin

@@ -69,6 +69,7 @@ module Coax
       @connect_in_flight = false
       @connected = false
       @closed = false
+      @disconnect_run = false
       @max_pre_auth_messages = normalize_limit(max_pre_auth_messages, MAX_PRE_AUTH_BUFFER)
       @max_pending_messages = normalize_limit(max_pending_messages, 128)
       @max_pending_bytes = normalize_limit(max_pending_bytes, 4 * 1024 * 1024)
@@ -130,6 +131,10 @@ module Coax
         end
         if @closed
           @pre_auth_buffer = nil
+          if @disconnect_run
+            return [:rejected, []]
+          end
+          @disconnect_run = true
           return [:closed_after_connect, []]
         end
         @connected = true
@@ -142,11 +147,12 @@ module Coax
     # Atomically marks closed and returns whether teardown should invoke disconnect now.
     def mark_closed_for_teardown!
       @state_mutex.synchronize do
-        was_connected = @connected && !@closed
         @closed = true
         @pre_auth_buffer = nil
         @beat_connection = nil
-        was_connected
+        should_run = @connected && !@disconnect_run
+        @disconnect_run = true if should_run
+        should_run
       end
     end
 
