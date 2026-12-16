@@ -68,7 +68,11 @@ coax_sock_t coax_sock_dup(coax_sock_t orig) {
     }
     return COAX_INVALID_SOCK;
 #else
+  #ifdef F_DUPFD_CLOEXEC
+    return fcntl(orig, F_DUPFD_CLOEXEC, 0);
+  #else
     return dup(orig);
+  #endif
 #endif
 }
 

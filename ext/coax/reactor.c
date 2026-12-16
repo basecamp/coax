@@ -53,7 +53,7 @@ typedef struct coax_shard {
     bool initialized;
     bool wakeup_ready;
     bool thread_started;
-    bool running;
+    coax_atomic_u32_t running;
     bool accepting;
 
     /* Owned exclusively by this shard's I/O thread (zero cross-shard contention!) */
@@ -111,7 +111,7 @@ static void reactor_push_event(coax_reactor_t *r, coax_event_type_t type,
     e->close_code = close_code;
     e->len = len;
     if (data && len > 0) {
-        e->data = (uint8_t *)malloc(len + 1);
+        e->data = (uint8_t *)malloc((size_t)len + 1);
         if (!e->data) { free(e); return; }
         memcpy(e->data, data, len);
         e->data[len] = '\0';
@@ -539,7 +539,7 @@ static void shard_process_commands(coax_shard_t *s) {
             break;
         }
         case CMD_STOP: {
-            s->running = false;
+            coax_atomic_store(&s->running, 0);
             break;
         }
         }
@@ -578,13 +578,16 @@ static void shard_abort_pending_commands(coax_shard_t *s) {
 static void *shard_thread_main(void *arg) {
     coax_shard_t *s = (coax_shard_t *)arg;
     /* Single shared 64 KiB read scratch buffer per shard thread (0 idle read RAM/conn!) */
-    uint8_t *scratch = (uint8_t *)malloc(65536);
+    uint8_t stack_scratch[4096];
+    uint8_t *heap_scratch = (uint8_t *)malloc(65536);
+    uint8_t *scratch = heap_scratch ? heap_scratch : stack_scratch;
+    size_t scratch_len = heap_scratch ? 65536 : sizeof(stack_scratch);
     coax_poll_event_t evs[128];
 
     s->last_heartbeat_ms = coax_monotonic_ms();
     s->last_drain_tick_ms = s->last_heartbeat_ms;
 
-    while (s->running) {
+    while (coax_atomic_load(&s->running)) {
         int n = coax_poller_wait(s->poller, evs, 128, 50);
         if (n > 0) {
             for (int i = 0; i < n; i++) {
@@ -619,7 +622,7 @@ static void *shard_thread_main(void *arg) {
                     /* Bounded per-wakeup read budget (4 x 64 KiB = 256 KiB) so one noisy
                      * client cannot monopolize its shard thread (epoll/kqueue/poll are LT). */
                     for (int read_iter = 0; read_iter < 4; read_iter++) {
-                        coax_ssize_t nr = coax_sock_read(c->fd, scratch, 65536);
+                        coax_ssize_t nr = coax_sock_read(c->fd, scratch, scratch_len);
                         if (nr > 0) {
                             ws_cb_ctx_t wctx = { .s = s, .c = c, .closed = false };
                             coax_ws_err_t err = coax_ws_parser_feed(&c->parser, scratch, (size_t)nr,
@@ -649,13 +652,13 @@ static void *shard_thread_main(void *arg) {
         }
 
         shard_process_commands(s);
-        if (!s->running) break;
+        if (!coax_atomic_load(&s->running)) break;
         shard_tick_timers(s, coax_monotonic_ms());
         shard_update_stats(s);
     }
 
     shard_abort_pending_commands(s);
-    free(scratch);
+    free(heap_scratch);
     return NULL;
 }
 
@@ -766,9 +769,9 @@ int coax_reactor_start(coax_reactor_t *r) {
     }
     coax_atomic_store(&r->started, 1);
     for (uint32_t i = 0; i < r->shard_count; i++) {
-        r->shards[i].running = true;
+        coax_atomic_store(&r->shards[i].running, 1);
         if (coax_thread_create(&r->shards[i].thread, shard_thread_main, &r->shards[i]) != 0) {
-            r->shards[i].running = false;
+            coax_atomic_store(&r->shards[i].running, 0);
             coax_reactor_stop(r);
             return -1;
         }
@@ -782,20 +785,10 @@ void coax_reactor_stop(coax_reactor_t *r) {
     coax_atomic_store(&r->started, 0);
     for (uint32_t i = 0; i < r->shard_count; i++) {
         coax_shard_t *s = &r->shards[i];
-        coax_cmd_t *cmd = s->thread_started ? (coax_cmd_t *)calloc(1, sizeof(*cmd)) : NULL;
         coax_mutex_lock(&s->cmd_mu);
         s->accepting = false;
-        if (cmd) {
-            cmd->type = CMD_STOP;
-            cmd->next = NULL;
-            if (s->cmd_tail) {
-                s->cmd_tail->next = cmd;
-            } else {
-                s->cmd_head = cmd;
-            }
-            s->cmd_tail = cmd;
-        }
         coax_mutex_unlock(&s->cmd_mu);
+        coax_atomic_store(&s->running, 0);
         if (s->thread_started) {
             coax_wakeup_signal(&s->wakeup);
         }
@@ -804,7 +797,7 @@ void coax_reactor_stop(coax_reactor_t *r) {
         if (!r->shards[i].thread_started) continue;
         coax_thread_join(r->shards[i].thread);
         r->shards[i].thread_started = false;
-        r->shards[i].running = false;
+        coax_atomic_store(&r->shards[i].running, 0);
         shard_abort_pending_commands(&r->shards[i]);
     }
 
@@ -961,8 +954,10 @@ bool coax_reactor_close_conn(coax_reactor_t *r, uint64_t conn_id, uint16_t code,
     cmd->type = CMD_CLOSE_CONN;
     cmd->conn_id = conn_id;
     cmd->close_code = code;
-    if (reason && reason_len > 0) {
-        cmd->str1 = (char *)malloc(reason_len + 1);
+    if (!reason) reason_len = 0;
+    if (reason_len > 123) reason_len = 123;
+    if (reason_len > 0) {
+        cmd->str1 = (char *)malloc((size_t)reason_len + 1);
         if (cmd->str1) {
             memcpy(cmd->str1, reason, reason_len);
             cmd->str1[reason_len] = '\0';
@@ -1045,6 +1040,7 @@ bool coax_reactor_broadcast(coax_reactor_t *r,
                             const char *stream, size_t stream_len,
                             const char *json_payload, size_t payload_len) {
     if (!r || !coax_atomic_load(&r->started) || !stream || !json_payload) return false;
+    if (stream_len > COAX_MAX_STREAM_LEN || payload_len > 0x7FFFFFFFU) return false;
     coax_buf_t *sbuf = coax_buf_from_bytes(stream, (uint32_t)stream_len);
     coax_buf_t *pbuf = coax_buf_from_bytes(json_payload, (uint32_t)payload_len);
     if (!sbuf || !pbuf) {

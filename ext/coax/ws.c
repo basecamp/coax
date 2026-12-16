@@ -549,6 +549,7 @@ coax_buf_t *coax_ws_frame_buf(uint8_t opcode, const void *payload, uint32_t len)
         hdr_len = 10;
     }
 
+    if (len > 0 && !payload) return NULL;
     if (len > UINT32_MAX - hdr_len) return NULL;
     coax_buf_t *buf = coax_buf_alloc(hdr_len + len);
     if (!buf) return NULL;
@@ -576,10 +577,11 @@ coax_buf_t *coax_ws_frame_pong_buf(const void *payload, uint32_t len) {
 }
 
 coax_buf_t *coax_ws_frame_close_buf(uint16_t code, const char *reason, uint32_t reason_len) {
+    if (!reason) reason_len = 0;
     if (reason_len > 123) reason_len = 123;
     uint8_t tmp[125];
     coax_write_be16(tmp, code);
-    if (reason && reason_len > 0) {
+    if (reason_len > 0) {
         memcpy(tmp + 2, reason, reason_len);
     }
     return coax_ws_frame_buf(COAX_WS_OP_CLOSE, tmp, 2 + reason_len);

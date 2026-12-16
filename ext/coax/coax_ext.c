@@ -107,6 +107,7 @@ static void *stop_nogvl(void *arg) {
 static VALUE rb_reactor_stop(VALUE self) {
     coax_reactor_t *r = get_reactor(self);
     rb_thread_call_without_gvl(stop_nogvl, r, RUBY_UBF_IO, NULL);
+    RB_GC_GUARD(self);
     return self;
 }
 
@@ -149,7 +150,13 @@ static VALUE rb_reactor_add_fd(int argc, VALUE *argv, VALUE self) {
     coax_buf_t *init_buf = NULL;
     if (!NIL_P(vinit)) {
         StringValue(vinit);
-        init_buf = coax_buf_from_bytes(RSTRING_PTR(vinit), (uint32_t)RSTRING_LEN(vinit));
+        long init_len = RSTRING_LEN(vinit);
+        if (init_len < 0 || (uint64_t)init_len > UINT32_MAX) {
+            rb_raise(rb_eArgError, "initial buffer too large");
+        }
+        init_buf = coax_buf_from_bytes(RSTRING_PTR(vinit), (uint32_t)init_len);
+        RB_GC_GUARD(vinit);
+        if (!init_buf) rb_memerror();
     }
 
     coax_sock_t fd;
@@ -182,6 +189,7 @@ static VALUE rb_reactor_add_fd(int argc, VALUE *argv, VALUE self) {
 
     add_conn_arg_t arg = { .r = r, .fd = fd, .initial_buf = init_buf, .conn_id = 0 };
     rb_thread_call_without_gvl(add_conn_nogvl, &arg, RUBY_UBF_IO, NULL);
+    RB_GC_GUARD(self);
     coax_buf_unref(init_buf);
 
     if (arg.conn_id == 0) return Qnil;
@@ -192,7 +200,12 @@ static VALUE rb_reactor_send_text(VALUE self, VALUE vcid, VALUE vdata) {
     coax_reactor_t *r = get_reactor(self);
     uint64_t cid = NUM2ULL(vcid);
     StringValue(vdata);
-    bool ok = coax_reactor_send_text(r, cid, RSTRING_PTR(vdata), (uint32_t)RSTRING_LEN(vdata));
+    long data_len = RSTRING_LEN(vdata);
+    if (data_len < 0 || (uint64_t)data_len > 0x7FFFFFFFU) {
+        rb_raise(rb_eArgError, "message payload too large");
+    }
+    bool ok = coax_reactor_send_text(r, cid, RSTRING_PTR(vdata), (uint32_t)data_len);
+    RB_GC_GUARD(vdata);
     return ok ? Qtrue : Qfalse;
 }
 
@@ -206,10 +219,12 @@ static VALUE rb_reactor_close_conn(int argc, VALUE *argv, VALUE self) {
     uint32_t reason_len = 0;
     if (!NIL_P(vreason)) {
         StringValue(vreason);
+        long rlen = RSTRING_LEN(vreason);
         reason = RSTRING_PTR(vreason);
-        reason_len = (uint32_t)RSTRING_LEN(vreason);
+        reason_len = rlen > 123 ? 123U : (uint32_t)(rlen < 0 ? 0 : rlen);
     }
     bool ok = coax_reactor_close_conn(r, cid, code, reason, reason_len);
+    RB_GC_GUARD(vreason);
     return ok ? Qtrue : Qfalse;
 }
 
@@ -288,6 +303,7 @@ static VALUE rb_reactor_pop_event(int argc, VALUE *argv, VALUE self) {
     arg.timeout_ms = NUM2UINT(vtimeout);
 
     rb_thread_call_without_gvl(pop_event_nogvl, &arg, pop_event_ubf, &arg);
+    RB_GC_GUARD(self);
     if (!arg.got) return Qnil;
 
     VALUE sym = Qnil;
