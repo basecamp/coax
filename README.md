@@ -1,6 +1,6 @@
 # Coax
 
-ActionCable, just faster and more efficient.
+Same cable, just faster.
 
 ## Installation
 

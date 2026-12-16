@@ -7,7 +7,7 @@ Gem::Specification.new do |spec|
   spec.version = Coax::VERSION
   spec.authors = ["Stanko K.R."]
   spec.email = "stanko@37signals.com"
-  spec.summary = "ActionCable, but faster and more efficient"
+  spec.summary = "Same cable, just faster."
   spec.description = <<~DESC
     Coax is a drop-in native accelerator for ActionCable.
     Same Channels, same Connections, just faster, or more efficient, or both.
