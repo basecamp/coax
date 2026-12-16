@@ -28,7 +28,7 @@ module Coax
       @gate_mutexes = Array.new(16) { Mutex.new }
 
       @pinned_mutex = Mutex.new
-      @pinned_listeners = Hash.new { |h, k| h[k] = [] } # stream => [{conn_id:, ident:, cb:, coder:}]
+      @pinned_listeners = {} # stream => [{conn_id:, ident:, cb:, coder:}]
       @has_pinned_listeners = false
 
       @work_queue = Thread::Queue.new
@@ -252,8 +252,9 @@ module Coax
     def subscribe_pinned(conn_id, stream, identifier, callback, coder)
       activated = false
       @pinned_mutex.synchronize do
-        activated = @pinned_listeners[stream].empty?
-        @pinned_listeners[stream] << { conn_id: conn_id, ident: identifier, cb: callback, coder: coder }
+        list = (@pinned_listeners[stream] ||= [])
+        activated = list.empty?
+        list << { conn_id: conn_id, ident: identifier, cb: callback, coder: coder }
         @has_pinned_listeners = true
       end
       @adapter_bridge.on_stream_activated(stream) if activated
@@ -276,8 +277,11 @@ module Coax
       @reactor.broadcast(stream, json_payload)
       return unless @has_pinned_listeners
 
-      listeners = @pinned_mutex.synchronize { @pinned_listeners[stream].dup }
-      return if listeners.empty?
+      listeners = @pinned_mutex.synchronize do
+        list = @pinned_listeners[stream]
+        list ? list.dup : nil
+      end
+      return if listeners.nil? || listeners.empty?
 
       listeners.each do |entry|
         begin
@@ -584,8 +588,8 @@ module Coax
       deactivated_streams = []
       @pinned_mutex.synchronize do
         @pinned_listeners.each do |stream, list|
-          list.reject! { |e| e[:conn_id] == conn_id && e[:ident] == identifier }
-          if list.empty?
+          removed = list.reject! { |e| e[:conn_id] == conn_id && e[:ident] == identifier }
+          if removed && list.empty?
             deactivated_streams << stream
           end
         end
@@ -599,8 +603,8 @@ module Coax
       deactivated_streams = []
       @pinned_mutex.synchronize do
         @pinned_listeners.each do |stream, list|
-          list.reject! { |e| e[:conn_id] == conn_id }
-          if list.empty?
+          removed = list.reject! { |e| e[:conn_id] == conn_id }
+          if removed && list.empty?
             deactivated_streams << stream
           end
         end

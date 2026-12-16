@@ -23,13 +23,23 @@ module Coax
     def async_adapter?
       return true if @adapter.nil?
       klass = @adapter.class.name.to_s
-      klass.include?("SubscriptionAdapter::Async") || klass.include?("SubscriptionAdapter::Inline")
+      klass.include?("SubscriptionAdapter::Async") ||
+        klass.include?("SubscriptionAdapter::Inline") ||
+        klass.include?("SubscriptionAdapter::Test")
+    end
+
+    def test_adapter?
+      return false if @adapter.nil?
+      @adapter.class.name.to_s.include?("SubscriptionAdapter::Test")
     end
 
     # Called by ActionCable.server.broadcast / adapter.broadcast
     def broadcast(stream, payload)
       json = payload.is_a?(String) ? payload : JSON.generate(payload)
-      if async_adapter?
+      if test_adapter?
+        @adapter.broadcast(stream.to_s, json)
+        @engine.broadcast_raw(stream.to_s, json)
+      elsif async_adapter?
         @engine.broadcast_raw(stream.to_s, json)
       else
         @adapter.broadcast(stream.to_s, json)

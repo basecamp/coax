@@ -392,4 +392,78 @@ class ConcurrencyAndRegressionsTest < Minitest::Test
     c1&.close rescue nil
     engine&.stop
   end
+
+  def test_broadcast_on_native_stream_does_not_drop_upstream_subscription_on_unrelated_unsubscribe
+    fake_adapter = Class.new do
+      attr_reader :subs, :unsubs
+      def initialize
+        @mutex = Mutex.new
+        @subs = {}
+        @unsubs = []
+      end
+      def subscribe(channel, callback, _success = nil)
+        @mutex.synchronize { @subs[channel] = callback }
+      end
+      def unsubscribe(channel, _callback)
+        @mutex.synchronize do
+          @subs.delete(channel)
+          @unsubs << channel
+        end
+      end
+      def broadcast(channel, payload)
+        cb = @mutex.synchronize { @subs[channel] }
+        cb&.call(payload)
+      end
+    end.new
+
+    conn_class = Class.new(Coax::ConnectionBase) do
+      identified_by :user_id
+      def connect
+        self.user_id = env["HTTP_X_USER_ID"]
+      end
+    end
+
+    cfg = Coax::Configuration.new
+    cfg.io_threads = 1
+    cfg.worker_threads = 2
+    cfg.heartbeat_interval_ms = 60_000
+    cfg.max_connects_per_sec = 0.0
+    cfg.max_subscribes_per_sec = 0.0
+    engine = Coax::Engine.new(cfg, pubsub_adapter: fake_adapter).start
+
+    s1, c1 = UNIXSocket.pair
+    engine.attach_socket(s1, connection_class: conn_class, env: { "HTTP_X_USER_ID" => "u1" })
+    assert_equal "welcome", ws_read_json(c1, timeout: 2.0)["type"]
+
+    # Subscribe to two native hibernated channels on the same connection (which also has a pinned internal channel)
+    ident_unreads = JSON.generate(channel: FastChannel.name, room: "unreads")
+    ident_room    = JSON.generate(channel: FastChannel.name, room: "room1")
+    send_masked_json(c1, command: "subscribe", identifier: ident_unreads)
+    assert_equal "confirm_subscription", ws_read_json(c1, timeout: 2.0)["type"]
+    send_masked_json(c1, command: "subscribe", identifier: ident_room)
+    assert_equal "confirm_subscription", ws_read_json(c1, timeout: 2.0)["type"]
+
+    # Wait briefly for upstream adapter activation
+    deadline = Process.clock_gettime(Process::CLOCK_MONOTONIC) + 2.0
+    sleep 0.01 until fake_adapter.subs.key?("room:unreads") || Process.clock_gettime(Process::CLOCK_MONOTONIC) > deadline
+    assert fake_adapter.subs.key?("room:unreads"), "Expected upstream subscription for room:unreads"
+
+    # First broadcast on native stream (must NOT auto-vivify @pinned_listeners["room:unreads"])
+    engine.broadcast("room:unreads", JSON.generate(seq: 1))
+    assert_equal({ "seq" => 1 }, ws_read_json(c1, timeout: 2.0)["message"])
+
+    # Unsubscribe from unrelated room channel (e.g. switching rooms in Campfire)
+    send_masked_json(c1, command: "unsubscribe", identifier: ident_room)
+    sleep 0.1
+
+    refute_includes fake_adapter.unsubs, "room:unreads",
+                    "Unrelated unsubscribe must not deactivate upstream subscription for room:unreads"
+
+    # Subsequent broadcasts on room:unreads must still arrive!
+    engine.broadcast("room:unreads", JSON.generate(seq: 2))
+    assert_equal({ "seq" => 2 }, ws_read_json(c1, timeout: 2.0)["message"])
+  ensure
+    c1&.close rescue nil
+    engine&.stop
+  end
 end
