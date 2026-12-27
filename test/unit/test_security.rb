@@ -379,4 +379,210 @@ class TestSecurityHardening < Minitest::Test
   ensure
     eng&.stop
   end
+
+  def test_failed_upgrade_does_not_leak_pending_handshake_slot
+    cfg = Coax::Configuration.new
+    cfg.max_pending_handshakes = 2
+    cfg.heartbeat_interval_ms = 60_000
+    eng = Coax::Engine.new(cfg)
+    eng.start
+
+    failing_env = {
+      "REQUEST_METHOD" => "GET",
+      "HTTP_UPGRADE" => "websocket",
+      "HTTP_CONNECTION" => "Upgrade",
+      "HTTP_SEC_WEBSOCKET_KEY" => "dGhlIHNhbXBsZSBub25jZQ==",
+      "HTTP_SEC_WEBSOCKET_VERSION" => "13",
+      "rack.hijack" => -> { raise IOError, "socket closed mid-upgrade" }
+    }
+
+    5.times do
+      assert_raises(IOError) { eng.handle_rack_upgrade(failing_env, connection_class: SecSlowAuthConn) }
+    end
+
+    assert_equal 0, eng.stats[:pending_handshakes]
+
+    s_srv, s_cli = UNIXSocket.pair
+    ok_env = failing_env.merge("HTTP_X_USER_ID" => "ok", "rack.hijack" => -> { s_srv })
+    status, _, _ = eng.handle_rack_upgrade(ok_env, connection_class: SecSlowAuthConn)
+    assert_equal(-1, status)
+    handshake = s_cli.gets("\r\n\r\n")
+    assert_includes handshake, "101 Switching Protocols"
+    assert_equal({ "type" => "welcome" }, ws_read_json(s_cli, timeout: 3.0))
+    s_cli.close
+  ensure
+    eng&.stop
+  end
+
+  def test_connect_rate_limit_sheds_at_upgrade_and_pre_auth_byte_cap_evicts
+    cfg = Coax::Configuration.new
+    cfg.heartbeat_interval_ms = 60_000
+    cfg.max_connects_per_sec = 2.0
+    cfg.max_pre_auth_bytes = 256
+    eng = Coax::Engine.new(cfg)
+    eng.start
+
+    base_env = {
+      "REQUEST_METHOD" => "GET",
+      "HTTP_UPGRADE" => "websocket",
+      "HTTP_CONNECTION" => "Upgrade",
+      "HTTP_SEC_WEBSOCKET_KEY" => "dGhlIHNhbXBsZSBub25jZQ==",
+      "HTTP_SEC_WEBSOCKET_VERSION" => "13",
+      "HTTP_X_USER_ID" => "ok"
+    }
+
+    # Burst is 10 for rate < 10; 15 rapid upgrades must shed excess with 503 immediately
+    statuses = []
+    clients = []
+    15.times do
+      s_srv, s_cli = UNIXSocket.pair
+      status, headers, _ = eng.handle_rack_upgrade(base_env.merge("rack.hijack" => -> { s_srv }), connection_class: SecSlowAuthConn)
+      statuses << status
+      if status == -1
+        clients << s_cli
+      else
+        assert_includes 1..15, headers["retry-after"].to_i
+        s_srv.close
+        s_cli.close
+      end
+    end
+    assert_includes statuses, -1
+    assert_includes statuses, 503
+
+    # Oversized pre-auth payload (> 256 bytes) before slow connect finishes closes immediately with 1008
+    s_srv2, s_cli2 = UNIXSocket.pair
+    eng.attach_socket(s_srv2, connection_class: SecSlowAuthConn, env: { "HTTP_X_USER_ID" => "ok" })
+    big_msg = JSON.generate(command: "subscribe", identifier: JSON.generate(channel: "SecMainChannel", pad: "x" * 300))
+    s_cli2.write(ws_client_frame(big_msg))
+    assert_equal({ "__close__" => 1008 }, ws_read_json(s_cli2, timeout: 3.0))
+
+    s_cli2.close
+    clients.each { |c| c.close rescue nil }
+  ensure
+    eng&.stop
+  end
+
+  def test_binary_frame_is_rejected_with_1003_and_invalid_handshake_rejected
+    cfg = Coax::Configuration.new
+    cfg.heartbeat_interval_ms = 60_000
+    eng = Coax::Engine.new(cfg)
+    eng.start
+
+    # Non-GET upgrade and invalid Sec-WebSocket-Key rejected with 400
+    post_env = {
+      "REQUEST_METHOD" => "POST",
+      "HTTP_UPGRADE" => "websocket",
+      "HTTP_CONNECTION" => "Upgrade",
+      "HTTP_SEC_WEBSOCKET_KEY" => "dGhlIHNhbXBsZSBub25jZQ==",
+      "HTTP_SEC_WEBSOCKET_VERSION" => "13"
+    }
+    assert_equal 400, eng.handle_rack_upgrade(post_env, connection_class: SecSlowAuthConn).first
+
+    bad_key_env = post_env.merge("REQUEST_METHOD" => "GET", "HTTP_SEC_WEBSOCKET_KEY" => "not-a-valid-key")
+    assert_equal 400, eng.handle_rack_upgrade(bad_key_env, connection_class: SecSlowAuthConn).first
+
+    # Binary frame with non-UTF-8 bytes closes with 1003
+    s_srv, s_cli = UNIXSocket.pair
+    eng.attach_socket(s_srv, connection_class: SecSlowAuthConn, env: { "HTTP_X_USER_ID" => "ok" })
+    assert_equal({ "type" => "welcome" }, ws_read_json(s_cli, timeout: 3.0))
+
+    s_cli.write(ws_client_frame("\xFF\xFE\xFD".b, opcode: 0x2))
+    assert_equal({ "__close__" => 1003 }, ws_read_json(s_cli, timeout: 3.0))
+    s_cli.close
+  ensure
+    eng&.stop
+  end
+
+  def test_method_defined_identified_by_and_command_callbacks_and_adapter_bridge_resilience
+    # Method-defined identified_by (not backed by @ivar) must still wire internal disconnect channel
+    method_id_conn = Class.new(Coax::ConnectionBase) do
+      identified_by :computed_user
+
+      def computed_user
+        "method_user_7"
+      end
+    end
+
+    # Connection with ActiveSupport-like _command_callbacks
+    cmd_calls = []
+    cb_conn = Class.new(Coax::ConnectionBase) do
+      identified_by :blocked
+      define_singleton_method(:_command_callbacks) { [:auth_check] }
+      define_method(:connect) do
+        self.blocked = (env["HTTP_X_BLOCK_CMD"] == "1")
+      end
+      define_method(:run_callbacks) do |kind, &blk|
+        cmd_calls << kind
+        return if blocked
+        blk.call
+      end
+    end
+
+    cfg = Coax::Configuration.new
+    cfg.heartbeat_interval_ms = 60_000
+    eng = Coax::Engine.new(cfg)
+    eng.start
+
+    # 1. Method-defined identified_by receives remote disconnect
+    s_srv, s_cli = UNIXSocket.pair
+    eng.attach_socket(s_srv, connection_class: method_id_conn)
+    assert_equal({ "type" => "welcome" }, ws_read_json(s_cli, timeout: 3.0))
+    eng.broadcast("action_cable/method_user_7", JSON.generate(type: "disconnect", reconnect: false))
+    disc = ws_read_json(s_cli, timeout: 3.0)
+    assert_equal "disconnect", disc["type"]
+    assert_equal "remote", disc["reason"]
+    s_cli.close
+
+    # 2. Command callbacks execute and can halt commands
+    s_srv2, s_cli2 = UNIXSocket.pair
+    eng.attach_socket(s_srv2, connection_class: cb_conn, env: { "HTTP_X_BLOCK_CMD" => "1" })
+    assert_equal({ "type" => "welcome" }, ws_read_json(s_cli2, timeout: 3.0))
+    ident = JSON.generate(channel: "SecMainChannel")
+    s_cli2.write(ws_client_frame(JSON.generate(command: "subscribe", identifier: ident)))
+    # Should NOT receive confirm_subscription because callback halted
+    assert_nil ws_read_json(s_cli2, timeout: 0.25)
+    assert_includes cmd_calls, :command
+    s_cli2.close
+
+    # 3. AdapterBridge preserves stream counts across async -> external swap & recovers from subscribe failure
+    flaky_adapter = Class.new do
+      attr_reader :subscribed, :fail_once
+      attr_accessor :should_fail
+
+      def initialize
+        @subscribed = []
+        @should_fail = true
+      end
+
+      def subscribe(stream, cb)
+        if @should_fail
+          @should_fail = false
+          raise "transient redis error"
+        end
+        @subscribed << [stream, cb]
+      end
+
+      def unsubscribe(_stream, _cb); end
+    end.new
+
+    bridge = Coax::AdapterBridge.new(eng, nil) # Starts on nil (async)
+    bridge.on_stream_activated("action_cable/user_1")
+    bridge.adapter = flaky_adapter # First subscribe raises and is caught
+    assert_empty flaky_adapter.subscribed
+
+    # Subsequent activation succeeds instead of staying poisoned
+    bridge.on_stream_activated("action_cable/user_2")
+    assert_equal ["action_cable/user_2"], flaky_adapter.subscribed.map(&:first)
+
+    # 4. subscribe_pinned deduplicates repeated (conn_id, stream, ident) registrations
+    hits = 0
+    eng.subscribe_pinned(999, "dedup_stream", "id_1", ->(_) { hits += 1 }, nil)
+    eng.subscribe_pinned(999, "dedup_stream", "id_1", ->(_) { hits += 10 }, nil)
+    # Only the replacement entry exists (verified via internal pinned_listeners size == 1)
+    assert_equal 1, eng.instance_variable_get(:@pinned_listeners)["dedup_stream"].size
+    eng.unsubscribe(999, "dedup_stream", "id_1")
+    assert_nil eng.instance_variable_get(:@pinned_listeners)["dedup_stream"]
+  ensure
+    eng&.stop
+  end
 end

@@ -407,10 +407,22 @@ bool coax_pubsub_subscribe(coax_pubsub_t *ps, coax_conn_t *c,
         return false;
     }
 
-    /* O(1) duplicate check on the connection's own subscription list */
-    if (coax_conn_find_sub(c, s->id, ie->id) != NULL) {
-        ident_release(ps, ie->id); /* Undo extra ref */
-        return true;
+    /* O(1) duplicate check on the connection's own subscription list, plus cap
+     * distinct identifiers per connection on the same stream to bound fan-out amplification. */
+    uint32_t same_stream_count = 0;
+    for (uint16_t i = 0; i < c->sub_count; i++) {
+        if (c->subs[i].stream_id == s->id) {
+            if (c->subs[i].ident_id == ie->id) {
+                ident_release(ps, ie->id); /* Undo extra ref */
+                return true;
+            }
+            same_stream_count++;
+        }
+    }
+    if (same_stream_count >= COAX_MAX_IDENTS_PER_STREAM_PER_CONN) {
+        ident_release(ps, ie->id);
+        if (created) stream_remove_if_empty(ps, s, NULL, NULL);
+        return false;
     }
 
     coax_ident_group_t *g = s->groups;

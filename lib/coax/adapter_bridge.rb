@@ -36,8 +36,12 @@ module Coax
               json = payload.is_a?(String) ? payload : JSON.generate(payload)
               @engine.broadcast_raw(stream, json)
             }
-            @upstream_callbacks[stream] = cb
-            @adapter.subscribe(stream, cb)
+            begin
+              @adapter.subscribe(stream, cb)
+              @upstream_callbacks[stream] = cb
+            rescue StandardError
+              nil
+            end
           end
         end
       end
@@ -69,24 +73,32 @@ module Coax
       end
     end
 
-    # Invoked when a C reactor shard reports a stream transitioned 0 -> 1 local subscribers
+    # Invoked when a C reactor shard or listener map transitions a stream 0 -> 1 local subscribers
     def on_stream_activated(stream)
-      return if async_adapter?
       @mutex.synchronize do
-        @stream_shard_counts[stream] = @stream_shard_counts.fetch(stream, 0) + 1
-        return if @upstream_callbacks.key?(stream)
+        prev = @stream_shard_counts.fetch(stream, 0)
+        @stream_shard_counts[stream] = prev + 1
+        return if async_adapter? || @upstream_callbacks.key?(stream)
         cb = ->(payload) {
           json = payload.is_a?(String) ? payload : JSON.generate(payload)
           @engine.broadcast_raw(stream, json)
         }
-        @upstream_callbacks[stream] = cb
-        @adapter.subscribe(stream, cb)
+        begin
+          @adapter.subscribe(stream, cb)
+          @upstream_callbacks[stream] = cb
+        rescue StandardError
+          if prev == 0
+            @stream_shard_counts.delete(stream)
+          else
+            @stream_shard_counts[stream] = prev
+          end
+          raise
+        end
       end
     end
 
-    # Invoked when a C reactor shard reports a stream transitioned 1 -> 0 local subscribers
+    # Invoked when a C reactor shard or listener map transitions a stream 1 -> 0 local subscribers
     def on_stream_deactivated(stream)
-      return if async_adapter?
       @mutex.synchronize do
         return unless @stream_shard_counts.key?(stream)
         cnt = @stream_shard_counts[stream] - 1
@@ -96,15 +108,16 @@ module Coax
         end
         @stream_shard_counts.delete(stream)
         cb = @upstream_callbacks.delete(stream)
-        @adapter.unsubscribe(stream, cb) if cb
+        @adapter.unsubscribe(stream, cb) if cb && !async_adapter?
       end
     end
 
     def shutdown
-      return if async_adapter?
       @mutex.synchronize do
-        @upstream_callbacks.each do |stream, cb|
-          @adapter.unsubscribe(stream, cb) rescue nil
+        unless async_adapter?
+          @upstream_callbacks.each do |stream, cb|
+            @adapter.unsubscribe(stream, cb) rescue nil
+          end
         end
         @upstream_callbacks.clear
         @stream_shard_counts.clear

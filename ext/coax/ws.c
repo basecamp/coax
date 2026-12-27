@@ -310,8 +310,14 @@ void coax_ws_parser_destroy(coax_ws_parser_t *p) {
 static bool ws_ensure_msg_cap(coax_ws_parser_t *p, size_t needed) {
     if (needed > p->max_frame_size) return false;
     if (needed <= p->msg_cap) return true;
-    size_t new_cap = p->msg_cap ? p->msg_cap * 2 : 256;
-    while (new_cap < needed) new_cap *= 2;
+    size_t new_cap = p->msg_cap ? p->msg_cap : 256;
+    while (new_cap < needed) {
+        if (new_cap > (size_t)p->max_frame_size / 2) {
+            new_cap = p->max_frame_size;
+            break;
+        }
+        new_cap *= 2;
+    }
     if (new_cap > p->max_frame_size) new_cap = p->max_frame_size;
     uint8_t *nb = (uint8_t *)realloc(p->msg_buf, new_cap);
     if (!nb) return false;
@@ -349,8 +355,8 @@ static coax_ws_err_t ws_finish_frame(coax_ws_parser_t *p, const coax_ws_callback
             }
             if (p->ctrl_len >= 2) {
                 code = coax_read_be16(p->ctrl_buf);
-                /* RFC 6455 §7.4.1 invalid close codes */
-                if (code < 1000 || code == 1004 || code == 1005 || code == 1006 ||
+                /* RFC 6455 §7.4.1 invalid/reserved close codes */
+                if (code < 1000 || code == 1004 || code == 1005 || code == 1006 || code == 1015 ||
                     (code >= 1016 && code <= 2999) || code >= 5000) {
                     return COAX_WS_ERR_PROTOCOL;
                 }
@@ -449,6 +455,7 @@ coax_ws_err_t coax_ws_parser_feed(coax_ws_parser_t *p, const uint8_t *data, size
             p->hdr_tmp[p->hdr_pos++] = data[i++];
             if (p->hdr_pos == 2) {
                 p->payload_len = coax_read_be16(p->hdr_tmp);
+                if (p->payload_len < 126) return COAX_WS_ERR_PROTOCOL; /* RFC 6455 §5.2 minimal length */
                 if (p->payload_len > p->max_frame_size ||
                     p->msg_len > p->max_frame_size ||
                     p->payload_len > (uint64_t)(p->max_frame_size - p->msg_len)) {
@@ -464,6 +471,7 @@ coax_ws_err_t coax_ws_parser_feed(coax_ws_parser_t *p, const uint8_t *data, size
             if (p->hdr_pos == 8) {
                 if (p->hdr_tmp[0] & 0x80U) return COAX_WS_ERR_PROTOCOL; /* MSB must be 0 */
                 p->payload_len = coax_read_be64(p->hdr_tmp);
+                if (p->payload_len <= 65535) return COAX_WS_ERR_PROTOCOL; /* RFC 6455 §5.2 minimal length */
                 if (p->payload_len > p->max_frame_size ||
                     p->msg_len > p->max_frame_size ||
                     p->payload_len > (uint64_t)(p->max_frame_size - p->msg_len)) {

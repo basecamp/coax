@@ -7,6 +7,7 @@
 
 #define COAX_MAX_STREAM_LEN 4096U
 #define COAX_MAX_IDENT_LEN  4096U
+#define COAX_MAX_IDENTS_PER_STREAM_PER_CONN 16U
 
 typedef void (*coax_stream_empty_fn)(const char *stream, size_t stream_len, void *ctx);
 typedef void (*coax_deliver_fn)(uint64_t conn_id, coax_buf_t *frame, void *ctx);

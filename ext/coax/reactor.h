@@ -54,6 +54,8 @@ typedef struct {
     uint32_t max_pending_handshakes;
     uint32_t max_subscriptions_per_connection;
     uint32_t max_pending_events;
+    size_t max_pending_event_bytes;
+    uint32_t close_timeout_ms;
 } coax_reactor_config_t;
 
 typedef struct {

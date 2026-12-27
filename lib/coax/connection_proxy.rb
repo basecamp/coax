@@ -34,9 +34,17 @@ module Coax
   end
 
   # Minimal subscriptions facade so ActionCable::Channel::Base#reject_subscription
-  # (`connection.subscriptions.remove_subscription(self)`) succeeds cleanly.
+  # (`connection.subscriptions.remove_subscription(self)`) runs unsubscribed callbacks cleanly.
   class SubscriptionsFacade
-    def remove_subscription(_channel); end
+    def remove_subscription(channel)
+      return unless channel && channel.respond_to?(:unsubscribe_from_channel)
+      return if channel.instance_variable_get(:@_coax_unsubscribing)
+      channel.instance_variable_set(:@_coax_unsubscribing, true)
+      channel.unsubscribe_from_channel
+    rescue StandardError
+      nil
+    end
+
     def unsubscribe_from_all; end
   end
 
@@ -44,6 +52,7 @@ module Coax
   # with Tier 1 automatic Rack `env` stripping after `connect` finishes.
   class ConnectionRecord
     MAX_PRE_AUTH_BUFFER = 64
+    MAX_PRE_AUTH_BYTES = 64 * 1024
 
     attr_reader :conn_id, :connection_class, :identifiers, :protocol, :server
     attr_reader :pinned_channels, :hibernated_identifiers
@@ -51,6 +60,7 @@ module Coax
 
     def initialize(conn_id:, engine:, connection_class:, env:, protocol:, server: nil,
                    max_pre_auth_messages: MAX_PRE_AUTH_BUFFER,
+                   max_pre_auth_bytes: MAX_PRE_AUTH_BYTES,
                    max_pending_messages: 128,
                    max_pending_bytes: 4 * 1024 * 1024,
                    state_mutex: nil)
@@ -63,26 +73,35 @@ module Coax
       @identifiers = {}
       @pinned_channels = {}       # identifier_str => channel instance (stateful/custom callback)
       @hibernated_identifiers = {} # identifier_str => channel_class (dehydrated!)
+      @sub_generations = {}       # identifier_str => Integer generation
+      @next_sub_gen = 0
       @env_stripped = false
       @beat_connection = nil
       @state_mutex = state_mutex || Mutex.new
       @connect_in_flight = false
       @connected = false
       @closed = false
+      @closing_early = false
       @disconnect_run = false
       @max_pre_auth_messages = normalize_limit(max_pre_auth_messages, MAX_PRE_AUTH_BUFFER)
+      @max_pre_auth_bytes = normalize_limit(max_pre_auth_bytes, MAX_PRE_AUTH_BYTES)
       @max_pending_messages = normalize_limit(max_pending_messages, 128)
       @max_pending_bytes = normalize_limit(max_pending_bytes, 4 * 1024 * 1024)
       @pending_messages = 0
       @pending_bytes = 0
       @pre_auth_buffer = []
+      @pre_auth_bytes = 0
+      @sub_tokens = nil
+      @sub_tokens_at = nil
     end
 
     def enqueue_pending_message!(bytes)
       @state_mutex.synchronize do
-        return :closed if @closed
-        if @pending_messages >= @max_pending_messages ||
-           (@pending_bytes + bytes) > @max_pending_bytes
+        return :closed if @closed || @closing_early
+        max_msgs = @connected ? @max_pending_messages : @max_pre_auth_messages
+        max_bytes = @connected ? @max_pending_bytes : @max_pre_auth_bytes
+        if @pending_messages >= max_msgs ||
+           (@pending_bytes + bytes) > max_bytes
           return :overflow
         end
         @pending_messages += 1
@@ -108,10 +127,19 @@ module Coax
       @state_mutex.synchronize { @connected }
     end
 
+    # Marks socket closed as soon as dispatcher receives :close, before worker picks up :connect.
+    def mark_closing_early!
+      @state_mutex.synchronize do
+        @closing_early = true
+        @pre_auth_buffer = nil
+        @pre_auth_bytes = 0
+      end
+    end
+
     # Returns false if connection was already closed before connect started.
     def begin_connect!
       @state_mutex.synchronize do
-        return false if @closed
+        return false if @closed || @closing_early
         @connect_in_flight = true
         true
       end
@@ -127,10 +155,12 @@ module Coax
         @connect_in_flight = false
         if rejected
           @pre_auth_buffer = nil
+          @pre_auth_bytes = 0
           return [:rejected, []]
         end
-        if @closed
+        if @closed || @closing_early
           @pre_auth_buffer = nil
+          @pre_auth_bytes = 0
           if @disconnect_run
             return [:rejected, []]
           end
@@ -140,6 +170,7 @@ module Coax
         @connected = true
         buf = @pre_auth_buffer
         @pre_auth_buffer = nil
+        @pre_auth_bytes = 0
         [:ok, buf || []]
       end
     end
@@ -148,7 +179,9 @@ module Coax
     def mark_closed_for_teardown!
       @state_mutex.synchronize do
         @closed = true
+        @closing_early = true
         @pre_auth_buffer = nil
+        @pre_auth_bytes = 0
         @beat_connection = nil
         should_run = @connected && !@disconnect_run
         @disconnect_run = true if should_run
@@ -166,7 +199,9 @@ module Coax
 
     def register_channel!(identifier_str, hibernatable:, channel_class:, channel:)
       @state_mutex.synchronize do
-        return :closed if @closed
+        return :closed if @closed || @closing_early
+        @next_sub_gen += 1
+        @sub_generations[identifier_str] = @next_sub_gen
         if hibernatable
           @hibernated_identifiers[identifier_str] = channel_class
           @pinned_channels.delete(identifier_str)
@@ -181,12 +216,47 @@ module Coax
 
     def unregister_channel!(identifier_str)
       @state_mutex.synchronize do
+        @sub_generations.delete(identifier_str)
         if (pinned = @pinned_channels.delete(identifier_str))
           [:pinned, pinned]
         elsif (klass = @hibernated_identifiers.delete(identifier_str))
           [:hibernated, klass]
         else
           [:none, nil]
+        end
+      end
+    end
+
+    def subscription_generation(identifier_str)
+      @state_mutex.synchronize { @sub_generations[identifier_str] }
+    end
+
+    def subscription_active?(identifier_str, gen = nil)
+      @state_mutex.synchronize do
+        return false if @closed || @closing_early
+        cur = @sub_generations[identifier_str]
+        return false unless cur
+        gen.nil? || cur == gen
+      end
+    end
+
+    # Per-connection subscribe token bucket so one client cannot exhaust the global bucket.
+    def take_subscribe_token?(rate_per_sec, burst)
+      return true if rate_per_sec <= 0.0
+      now = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+      @state_mutex.synchronize do
+        if @sub_tokens.nil?
+          @sub_tokens = burst.to_f
+          @sub_tokens_at = now
+        elsif now > @sub_tokens_at
+          @sub_tokens = [@sub_tokens + (now - @sub_tokens_at) * rate_per_sec, burst.to_f].min
+          @sub_tokens_at = now
+        end
+        if @sub_tokens >= 1.0
+          @sub_tokens -= 1.0
+          true
+        else
+          false
         end
       end
     end
@@ -218,6 +288,7 @@ module Coax
         hib = @hibernated_identifiers.dup
         @pinned_channels.clear
         @hibernated_identifiers.clear
+        @sub_generations.clear
         [pinned, hib]
       end
     end
@@ -226,12 +297,15 @@ module Coax
     # Returns :ready, :buffered, :overflow, or :closed.
     def gate_incoming_message(raw_json)
       @state_mutex.synchronize do
-        return :closed if @closed
+        return :closed if @closed || @closing_early
         return :ready if @connected
-        if @pre_auth_buffer.size >= @max_pre_auth_messages
+        bytes = raw_json.is_a?(String) ? raw_json.bytesize : 0
+        if @pre_auth_buffer.size >= @max_pre_auth_messages ||
+           (@pre_auth_bytes + bytes) > @max_pre_auth_bytes
           return :overflow
         end
         @pre_auth_buffer << raw_json
+        @pre_auth_bytes += bytes
         :buffered
       end
     end
@@ -239,10 +313,11 @@ module Coax
     # Marks connection authenticated after connect succeeds and returns any buffered frames.
     def mark_connected!
       @state_mutex.synchronize do
-        return [] if @closed
+        return [] if @closed || @closing_early
         @connected = true
         buf = @pre_auth_buffer
         @pre_auth_buffer = nil
+        @pre_auth_bytes = 0
         buf || []
       end
     end
@@ -320,8 +395,19 @@ module Coax
     def mark_closed!
       @state_mutex.synchronize do
         @closed = true
+        @closing_early = true
         @pre_auth_buffer = nil
+        @pre_auth_bytes = 0
       end
+    end
+
+    def all_identifiers_ractor_shareable?
+      @identifiers.each_value do |v|
+        unless v.nil? || v.is_a?(Integer) || v.is_a?(Float) || v.is_a?(String) || v.is_a?(Symbol) || v == true || v == false
+          return false
+        end
+      end
+      true
     end
 
     def all_channels_hibernated?
@@ -371,9 +457,14 @@ module Coax
           []
         end
       id_names.each do |name|
-        ivar = :"@#{name}"
-        if conn.instance_variable_defined?(ivar)
-          @identifiers[name] = conn.instance_variable_get(ivar)
+        if conn.respond_to?(name)
+          val = conn.public_send(name)
+          @identifiers[name] = val unless val.nil?
+        else
+          ivar = :"@#{name}"
+          if conn.instance_variable_defined?(ivar)
+            @identifiers[name] = conn.instance_variable_get(ivar)
+          end
         end
       end
     end
