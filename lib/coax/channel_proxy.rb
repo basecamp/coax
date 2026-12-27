@@ -65,6 +65,7 @@ module Coax
 
       rejected = false
       raised = false
+      unauthorized = false
       begin
         if channel.respond_to?(:subscribe_to_channel)
           channel.subscribe_to_channel
@@ -73,13 +74,25 @@ module Coax
           channel.subscribed if channel.respond_to?(:subscribed)
           rejected = channel.instance_variable_get(:@subscription_rejected) == true
         end
-      rescue StandardError
+      rescue StandardError => e
+        if defined?(ActionCable::Connection::Authorization::UnauthorizedError) &&
+           e.is_a?(ActionCable::Connection::Authorization::UnauthorizedError)
+          unauthorized = true
+        end
         rejected = true
         raised = true
       end
 
+      if unauthorized
+        @engine.unsubscribe_identifier(record.conn_id, identifier_str)
+        record.untrack_identifier_streams(identifier_str)
+        record.close(reason: "unauthorized", reconnect: false)
+        return :unauthorized
+      end
+
       if rejected
         @engine.unsubscribe_identifier(record.conn_id, identifier_str)
+        record.untrack_identifier_streams(identifier_str)
         if raised || !(channel.respond_to?(:subscribe_to_channel) && channel.instance_variable_get(:@reject_subscription))
           reject_subscription(record, identifier_str)
         end
@@ -95,6 +108,7 @@ module Coax
       )
       if mode == :closed
         @engine.unsubscribe_identifier(record.conn_id, identifier_str)
+        record.untrack_identifier_streams(identifier_str)
         invoke_unsubscribed(channel)
         return :closed
       end
@@ -148,6 +162,11 @@ module Coax
     rescue JSON::ParserError
       nil
     rescue StandardError => e
+      if defined?(ActionCable::Connection::Authorization::UnauthorizedError) &&
+         e.is_a?(ActionCable::Connection::Authorization::UnauthorizedError)
+        record.close(reason: "unauthorized", reconnect: false)
+        return nil
+      end
       logger = @config.logger
       logger.warn("[Coax] Channel action error (#{identifier_str}): #{e.class}: #{e.message}") if logger && logger.respond_to?(:warn)
       nil
@@ -231,6 +250,8 @@ module Coax
     end
 
     def invoke_unsubscribed(channel)
+      return if channel.instance_variable_get(:@_coax_unsubscribing)
+      channel.instance_variable_set(:@_coax_unsubscribing, true)
       if channel.respond_to?(:unsubscribe_from_channel)
         channel.unsubscribe_from_channel
       elsif channel.respond_to?(:unsubscribed)
@@ -293,6 +314,9 @@ module Coax
     end
 
     def stream_from(broadcasting, callback = nil, coder: nil, &block)
+      if defined?(::Ractor) && ::Ractor.current != ::Ractor.main
+        raise RuntimeError, "stream_from cannot be called inside a Ractor worker"
+      end
       target = instance_variable_get(:@coax_engine) || instance_variable_get(:@coax_reactor)
       conn_id = instance_variable_get(:@coax_conn_id)
       return super unless target && conn_id
@@ -300,6 +324,12 @@ module Coax
       stream_name = broadcasting.to_s
       if stream_name.empty? || stream_name.bytesize > ChannelRuntime::MAX_STREAM_BYTES
         raise ArgumentError, "Stream name exceeds maximum length (#{ChannelRuntime::MAX_STREAM_BYTES} bytes)"
+      end
+
+      rec = @connection&.instance_variable_get(:@coax_record)
+      if rec && !rec.track_stream_subscription(stream_name, @identifier)
+        reject
+        return
       end
 
       cb = callback || block
@@ -310,7 +340,10 @@ module Coax
       else
         # Custom Ruby callback or coder: pin channel in Ruby for 100% compatibility
         @coax_pinned = true
-        target.subscribe_pinned(conn_id, stream_name, @identifier, cb, coder)
+        unless target.subscribe_pinned(conn_id, stream_name, @identifier, cb, coder)
+          rec&.untrack_stream_subscription(stream_name, @identifier)
+          reject
+        end
       end
     end
 
@@ -329,18 +362,28 @@ module Coax
     end
 
     def stop_stream_from(broadcasting)
+      if defined?(::Ractor) && ::Ractor.current != ::Ractor.main
+        raise RuntimeError, "stop_stream_from cannot be called inside a Ractor worker"
+      end
       target = instance_variable_get(:@coax_engine) || instance_variable_get(:@coax_reactor)
       conn_id = instance_variable_get(:@coax_conn_id)
       return super unless target && conn_id
 
+      rec = @connection&.instance_variable_get(:@coax_record)
+      rec&.untrack_stream_subscription(broadcasting.to_s, @identifier)
       target.unsubscribe(conn_id, broadcasting.to_s, @identifier)
     end
 
     def stop_all_streams
+      if defined?(::Ractor) && ::Ractor.current != ::Ractor.main
+        raise RuntimeError, "stop_all_streams cannot be called inside a Ractor worker"
+      end
       target = instance_variable_get(:@coax_engine) || instance_variable_get(:@coax_reactor)
       conn_id = instance_variable_get(:@coax_conn_id)
       return super unless target && conn_id
 
+      rec = @connection&.instance_variable_get(:@coax_record)
+      rec&.untrack_identifier_streams(@identifier)
       target.unsubscribe_identifier(conn_id, @identifier)
     end
 

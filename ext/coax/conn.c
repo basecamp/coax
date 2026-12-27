@@ -23,7 +23,11 @@ void coax_conn_pool_destroy(coax_conn_pool_t *pool) {
                     coax_sock_close(c->fd);
                     c->fd = COAX_INVALID_SOCK;
                 }
+                            if (c->state == COAX_CONN_STATE_CLOSING && pool->closing_count > 0) {
+                    pool->closing_count--;
+                }
                 c->state = COAX_CONN_STATE_FREE;
+                c->closing_since_ms = 0;
             }
         }
         free(slab);
@@ -115,7 +119,11 @@ void coax_conn_free(coax_conn_pool_t *pool, coax_conn_t *c) {
         c->fd = COAX_INVALID_SOCK;
     }
 
+    if (c->state == COAX_CONN_STATE_CLOSING && pool->closing_count > 0) {
+        pool->closing_count--;
+    }
     c->state = COAX_CONN_STATE_FREE;
+    c->closing_since_ms = 0;
     c->generation = (c->generation + 1U) & 0xFFFFFFU;
     if (c->generation == 0) c->generation = 1;
 
@@ -136,8 +144,20 @@ void coax_conn_free(coax_conn_pool_t *pool, coax_conn_t *c) {
 bool coax_conn_enqueue_offset(coax_conn_pool_t *pool, coax_conn_t *c, coax_buf_t *buf, uint32_t offset) {
     if (!c || !buf || c->state == COAX_CONN_STATE_FREE || offset >= buf->len) return false;
     uint32_t rem = buf->len - offset;
-    if (rem > pool->max_write_queue_bytes ||
-        c->wq_bytes > pool->max_write_queue_bytes - rem) {
+    /* Allow a single large frame up to max_frame_size + envelope when queue is empty;
+     * enforce max_write_queue_bytes strictly once any bytes are already queued. */
+    uint32_t single_cap = pool->max_write_queue_bytes;
+    uint32_t frame_cap = (pool->max_frame_size <= UINT32_MAX - 8192U)
+                             ? (pool->max_frame_size + 8192U)
+                             : UINT32_MAX;
+    if (frame_cap > single_cap) single_cap = frame_cap;
+    if (c->wq_bytes == 0) {
+        if (rem > single_cap) {
+            pool->slow_consumer_drops++;
+            return false;
+        }
+    } else if (rem > pool->max_write_queue_bytes ||
+               c->wq_bytes > pool->max_write_queue_bytes - rem) {
         pool->slow_consumer_drops++;
         return false;
     }
@@ -276,6 +296,38 @@ void coax_conn_pool_each(coax_conn_pool_t *pool, coax_conn_iter_fn fn, void *ctx
         }
         for (uint32_t i = 0; i < limit; i++) {
             if (slab[i].state == COAX_CONN_STATE_OPEN) {
+                fn(&slab[i], ctx);
+            }
+        }
+    }
+}
+
+void coax_conn_pool_each_closing(coax_conn_pool_t *pool, coax_conn_iter_fn fn, void *ctx) {
+    for (uint32_t s = 0; s < pool->slab_count; s++) {
+        coax_conn_t *slab = pool->slabs[s];
+        uint32_t limit = COAX_SLAB_SIZE;
+        uint32_t base = s * COAX_SLAB_SIZE;
+        if (base + limit > pool->next_slot) {
+            limit = pool->next_slot - base;
+        }
+        for (uint32_t i = 0; i < limit; i++) {
+            if (slab[i].state == COAX_CONN_STATE_CLOSING) {
+                fn(&slab[i], ctx);
+            }
+        }
+    }
+}
+
+void coax_conn_pool_each_non_free(coax_conn_pool_t *pool, coax_conn_iter_fn fn, void *ctx) {
+    for (uint32_t s = 0; s < pool->slab_count; s++) {
+        coax_conn_t *slab = pool->slabs[s];
+        uint32_t limit = COAX_SLAB_SIZE;
+        uint32_t base = s * COAX_SLAB_SIZE;
+        if (base + limit > pool->next_slot) {
+            limit = pool->next_slot - base;
+        }
+        for (uint32_t i = 0; i < limit; i++) {
+            if (slab[i].state != COAX_CONN_STATE_FREE) {
                 fn(&slab[i], ctx);
             }
         }

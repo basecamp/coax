@@ -78,6 +78,8 @@ static VALUE rb_reactor_initialize(int argc, VALUE *argv, VALUE self) {
     if (!NIL_P(v = opt_fetch(opts, "max_pending_handshakes")))          cfg.max_pending_handshakes = NUM2UINT(v);
     if (!NIL_P(v = opt_fetch(opts, "max_subscriptions_per_connection")))cfg.max_subscriptions_per_connection = NUM2UINT(v);
     if (!NIL_P(v = opt_fetch(opts, "max_pending_events")))              cfg.max_pending_events = NUM2UINT(v);
+    if (!NIL_P(v = opt_fetch(opts, "max_pending_event_bytes")))         cfg.max_pending_event_bytes = NUM2SIZET(v);
+    if (!NIL_P(v = opt_fetch(opts, "close_timeout_ms")))                cfg.close_timeout_ms = NUM2UINT(v);
 
     coax_reactor_t *old = NULL;
     TypedData_Get_Struct(self, coax_reactor_t, &coax_reactor_type, old);

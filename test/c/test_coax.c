@@ -688,6 +688,148 @@ static void test_pubsub_length_caps_rehash_and_o1_churn(void) {
     printf("  [PASS] test_pubsub_length_caps_rehash_and_o1_churn\n");
 }
 
+static void test_ws_rejects_1015_and_nonminimal_lengths(void) {
+    /* 1. Reserved close code 1015 (0x03F7) must be rejected with 1002 */
+    coax_ws_parser_t p;
+    coax_ws_parser_init(&p, 4096);
+    uint8_t close_1015[8] = { 0x88, 0x82, 0x00, 0x00, 0x00, 0x00, 0x03, 0xF7 };
+    assert(coax_ws_parser_feed(&p, close_1015, sizeof(close_1015), NULL, NULL) == COAX_WS_ERR_PROTOCOL);
+    coax_ws_parser_destroy(&p);
+
+    /* 2. Non-minimal 16-bit length encoding (len = 50 < 126) must be rejected */
+    coax_ws_parser_init(&p, 4096);
+    uint8_t nonmin16[8] = { 0x81, 0xFE, 0x00, 0x32, 0x01, 0x02, 0x03, 0x04 };
+    assert(coax_ws_parser_feed(&p, nonmin16, sizeof(nonmin16), NULL, NULL) == COAX_WS_ERR_PROTOCOL);
+    coax_ws_parser_destroy(&p);
+
+    /* 3. Non-minimal 64-bit length encoding (len = 1000 <= 65535) must be rejected */
+    coax_ws_parser_init(&p, 4096);
+    uint8_t nonmin64[14] = { 0x81, 0xFF, 0, 0, 0, 0, 0, 0, 0x03, 0xE8, 1, 2, 3, 4 };
+    assert(coax_ws_parser_feed(&p, nonmin64, sizeof(nonmin64), NULL, NULL) == COAX_WS_ERR_PROTOCOL);
+    coax_ws_parser_destroy(&p);
+
+    printf("  [PASS] test_ws_rejects_1015_and_nonminimal_lengths\n");
+}
+
+static void test_pubsub_per_stream_ident_cap(void) {
+    coax_conn_pool_t pool;
+    coax_pubsub_t ps;
+    assert(coax_conn_pool_init(&pool, 65536, 65536) == 0);
+    assert(coax_pubsub_init(&ps) == 0);
+    ps.max_subs_per_conn = 1024;
+
+    coax_conn_t *c = coax_conn_alloc(&pool, COAX_INVALID_SOCK);
+    assert(c != NULL);
+
+    for (uint32_t i = 0; i < COAX_MAX_IDENTS_PER_STREAM_PER_CONN; i++) {
+        char id[32];
+        int il = snprintf(id, sizeof(id), "{\"c\":\"R\",\"n\":%u}", i);
+        assert(coax_pubsub_subscribe(&ps, c, "room_1", 6, id, (size_t)il, NULL));
+    }
+    /* Next distinct identifier on the exact same stream for this connection is capped */
+    assert(!coax_pubsub_subscribe(&ps, c, "room_1", 6, "{\"c\":\"R\",\"n\":999}", 17, NULL));
+    assert(ps.total_subscriptions == COAX_MAX_IDENTS_PER_STREAM_PER_CONN);
+
+    coax_pubsub_unsubscribe_conn(&ps, c, NULL, NULL);
+    coax_conn_free(&pool, c);
+    coax_pubsub_destroy(&ps);
+    coax_conn_pool_destroy(&pool);
+    printf("  [PASS] test_pubsub_per_stream_ident_cap\n");
+}
+
+static void test_closing_timeout_and_event_byte_cap_and_clean_stop(void) {
+    /* 1. Backpressured CLOSING socket with unread inbound bytes is torn down by close_timeout_ms */
+    coax_reactor_config_t cfg = {
+        .io_threads = 1,
+        .max_write_queue_bytes = 65536,
+        .max_frame_size = 65536,
+        .heartbeat_interval_ms = 60000,
+        .close_timeout_ms = 120,
+        .max_pending_event_bytes = 4096
+    };
+    coax_reactor_t *r = coax_reactor_create(&cfg);
+    assert(r != NULL && coax_reactor_start(r) == 0);
+
+    coax_sock_t sv[2];
+    assert(coax_test_socketpair(sv) == 0);
+    uint64_t cid = coax_reactor_add_conn(r, sv[0], NULL);
+    assert(cid != 0);
+
+    /* Fill send buffer so close frame backs up in CLOSING state */
+    char big[8192];
+    memset(big, 'x', sizeof(big));
+    for (int i = 0; i < 64; i++) {
+        coax_reactor_send_text(r, cid, big, sizeof(big));
+    }
+    coax_reactor_close_conn(r, cid, 1001, "remote", 6);
+    /* Send unread byte while server is closing — must not spin or hang */
+    uint8_t dummy = 0x81;
+    (void)coax_sock_write(sv[1], &dummy, 1);
+
+    bool got_close = false;
+    for (int i = 0; i < 20 && !got_close; i++) {
+        coax_event_t evt;
+        if (coax_reactor_pop_event(r, &evt, 100)) {
+            if (evt.type == COAX_EVT_CLOSE && evt.conn_id == cid) got_close = true;
+            coax_event_free_data(&evt);
+        }
+    }
+    assert(got_close);
+    coax_sock_close(sv[1]);
+
+    /* 2. Native event-queue byte cap evicts abusive client with 1008 instead of silently dropping */
+    assert(coax_test_socketpair(sv) == 0);
+    uint64_t cid2 = coax_reactor_add_conn(r, sv[0], NULL);
+    assert(cid2 != 0);
+    uint8_t frame[2200];
+    uint8_t payload[2048];
+    uint8_t mask[4] = { 0x11, 0x22, 0x33, 0x44 };
+    memset(payload, 'a', sizeof(payload));
+    size_t flen = make_client_frame(frame, 1, COAX_WS_OP_TEXT, payload, sizeof(payload), mask);
+    /* Write 6 frames in a single burst (12 KiB > 4 KiB max_pending_event_bytes) before popping */
+    uint8_t burst[2200 * 6];
+    for (int i = 0; i < 6; i++) {
+        memcpy(burst + (size_t)i * flen, frame, flen);
+    }
+    (void)coax_sock_write(sv[1], burst, flen * 6);
+    /* Wait for shard to hit max_pending_event_bytes while dispatcher isn't popping */
+    coax_stats_t st;
+    for (int w = 0; w < 200; w++) {
+        coax_reactor_get_stats(r, &st);
+        if (st.dropped_events >= 1) break;
+        struct timespec ts = { 0, 5000000L }; /* 5 ms */
+        nanosleep(&ts, NULL);
+    }
+    bool evicted = false;
+    for (int i = 0; i < 30 && !evicted; i++) {
+        coax_event_t evt;
+        if (coax_reactor_pop_event(r, &evt, 100)) {
+            if (evt.type == COAX_EVT_CLOSE && evt.conn_id == cid2) evicted = true;
+            coax_event_free_data(&evt);
+        }
+    }
+    assert(evicted);
+    coax_reactor_get_stats(r, &st);
+    assert(st.dropped_events >= 1);
+    coax_sock_close(sv[1]);
+
+    /* 3. Stop clears all active native sockets & subscriptions cleanly */
+    assert(coax_test_socketpair(sv) == 0);
+    uint64_t cid3 = coax_reactor_add_conn(r, sv[0], NULL);
+    assert(cid3 != 0);
+    assert(coax_reactor_subscribe(r, cid3, "s_stop", 6, "{\"c\":\"S\"}", 9));
+    coax_event_t evt;
+    if (coax_reactor_pop_event(r, &evt, 500)) coax_event_free_data(&evt);
+    coax_reactor_stop(r);
+    coax_reactor_get_stats(r, &st);
+    assert(st.active_connections == 0);
+    assert(st.active_streams == 0);
+    coax_sock_close(sv[1]);
+
+    coax_reactor_destroy(r);
+    printf("  [PASS] test_closing_timeout_and_event_byte_cap_and_clean_stop\n");
+}
+
 int main(void) {
     printf("Running Coax C11 unit tests...\n");
     test_ws_accept_key();
@@ -702,6 +844,9 @@ int main(void) {
     test_close_followed_by_large_header_no_leak();
     test_add_conn_racing_stop_no_deadlock();
     test_pubsub_length_caps_rehash_and_o1_churn();
+    test_ws_rejects_1015_and_nonminimal_lengths();
+    test_pubsub_per_stream_ident_cap();
+    test_closing_timeout_and_event_byte_cap_and_clean_stop();
     printf("All C11 tests passed!\n");
     return 0;
 }

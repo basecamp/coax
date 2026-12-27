@@ -29,9 +29,10 @@ typedef struct coax_conn {
     uint32_t slot;
     uint32_t generation;
     uint8_t state;
-    uint8_t want_write;
+    uint8_t poll_mask;
     uint8_t close_sent;
     uint8_t hibernated;
+    uint64_t closing_since_ms;
 
     coax_wq_node_t *wq_head;
     coax_wq_node_t *wq_tail;
@@ -74,6 +75,7 @@ typedef struct coax_conn_pool {
     uint32_t free_cap;
 
     uint32_t active_count;
+    uint32_t closing_count;
     uint32_t next_slot;
     uint32_t max_write_queue_bytes;
     uint32_t max_frame_size;
@@ -105,9 +107,11 @@ coax_conn_sub_t *coax_conn_find_sub(coax_conn_t *c, uint32_t stream_id, uint32_t
 bool coax_conn_add_sub(coax_conn_t *c, uint32_t stream_id, uint32_t ident_id, uint32_t max_subs);
 bool coax_conn_remove_sub(coax_conn_t *c, uint32_t stream_id, uint32_t ident_id);
 
-/* Iterate all active connections */
+/* Iterate all active (OPEN) connections */
 typedef void (*coax_conn_iter_fn)(coax_conn_t *c, void *ctx);
 void coax_conn_pool_each(coax_conn_pool_t *pool, coax_conn_iter_fn fn, void *ctx);
+void coax_conn_pool_each_closing(coax_conn_pool_t *pool, coax_conn_iter_fn fn, void *ctx);
+void coax_conn_pool_each_non_free(coax_conn_pool_t *pool, coax_conn_iter_fn fn, void *ctx);
 
 /* Approximate native memory used by the pool in bytes */
 size_t coax_conn_pool_mem_bytes(const coax_conn_pool_t *pool);

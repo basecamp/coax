@@ -19,6 +19,7 @@ struct coax_poller {
     uint64_t *udatas;
     int count;
     int cap;
+    int cursor;
 };
 
 coax_poller_t *coax_poller_create(void) {
@@ -88,7 +89,10 @@ int coax_poller_wait(coax_poller_t *p, coax_poll_event_t *out, int max_events, i
     if (n <= 0) return n;
 
     int emitted = 0;
-    for (int i = 0; i < p->count && emitted < max_events; i++) {
+    int start = (p->count > 0) ? (p->cursor % p->count) : 0;
+    int scanned = 0;
+    for (; scanned < p->count && emitted < max_events; scanned++) {
+        int i = (start + scanned) % p->count;
         short rev = p->fds[i].revents;
         if (rev == 0) continue;
         out[emitted].fd = p->fds[i].fd;
@@ -99,6 +103,9 @@ int coax_poller_wait(coax_poller_t *p, coax_poll_event_t *out, int max_events, i
         if (rev & (POLLERR | POLLHUP | POLLNVAL)) mask |= COAX_EV_ERR;
         out[emitted].events = mask;
         emitted++;
+    }
+    if (p->count > 0) {
+        p->cursor = (start + scanned) % p->count;
     }
     return emitted;
 }

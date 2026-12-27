@@ -6,7 +6,13 @@
 
 #define COAX_WAKEUP_UDATA 0ULL
 #define COAX_DEFAULT_MAX_PENDING_EVENTS 65536U
+#define COAX_DEFAULT_MAX_PENDING_EVENT_BYTES (32ULL * 1024ULL * 1024ULL)
+#define COAX_DEFAULT_CLOSE_TIMEOUT_MS 5000U
 #define COAX_MAX_IO_THREADS 16U
+#define COAX_MAX_PENDING_CMD_COUNT 65536U
+#define COAX_MAX_PENDING_CMD_BYTES (64ULL * 1024ULL * 1024ULL)
+#define COAX_MAX_CMDS_PER_TICK 1024U
+#define COAX_MAX_PINGS_PER_WAKEUP 16
 
 typedef enum {
     CMD_ADD_CONN = 1,
@@ -42,6 +48,7 @@ typedef struct coax_cmd {
     size_t len1;
     char *str2;
     size_t len2;
+    size_t bytes;
 } coax_cmd_t;
 
 typedef struct coax_shard {
@@ -61,16 +68,28 @@ typedef struct coax_shard {
     coax_pubsub_t pubsub;
     uint64_t last_heartbeat_ms;
     uint64_t last_drain_tick_ms;
+    uint64_t last_close_sweep_ms;
 
     /* Command queue (Ruby -> Shard) */
     coax_mutex_t cmd_mu;
     coax_cmd_t *cmd_head;
     coax_cmd_t *cmd_tail;
+    size_t cmd_count;
+    size_t cmd_bytes;
 
     /* Per-shard stats snapshot */
     coax_mutex_t stats_mu;
     coax_stats_t stats;
 } coax_shard_t;
+
+typedef struct coax_evt_conn_stats {
+    uint64_t conn_id;
+    uint32_t count;
+    size_t bytes;
+    struct coax_evt_conn_stats *next;
+} coax_evt_conn_stats_t;
+
+#define COAX_EVT_CONN_BUCKETS 256U
 
 struct coax_reactor {
     coax_reactor_config_t cfg;
@@ -89,35 +108,145 @@ struct coax_reactor {
     coax_event_t *evt_head;
     coax_event_t *evt_tail;
     uint32_t evt_count;
+    size_t evt_bytes;
+    coax_evt_conn_stats_t *evt_conn_buckets[COAX_EVT_CONN_BUCKETS];
     uint64_t dropped_events;
     bool evt_shutdown;
 };
 
-static void reactor_push_event(coax_reactor_t *r, coax_event_type_t type,
-                               uint64_t conn_id, uint16_t close_code,
-                               const void *data, uint32_t len) {
-    coax_mutex_lock(&r->evt_mu);
-    if (type == COAX_EVT_MESSAGE && r->evt_count >= r->cfg.max_pending_events) {
-        r->dropped_events++;
-        coax_mutex_unlock(&r->evt_mu);
-        return;
+static void evt_conn_stats_get(const coax_reactor_t *r, uint64_t conn_id, uint32_t *out_count, size_t *out_bytes) {
+    uint32_t b = (uint32_t)((conn_id ^ (conn_id >> 32)) & (COAX_EVT_CONN_BUCKETS - 1));
+    for (coax_evt_conn_stats_t *n = r->evt_conn_buckets[b]; n; n = n->next) {
+        if (n->conn_id == conn_id) {
+            *out_count = n->count;
+            *out_bytes = n->bytes;
+            return;
+        }
     }
-    coax_mutex_unlock(&r->evt_mu);
+    *out_count = 0;
+    *out_bytes = 0;
+}
+
+static void evt_conn_stats_add(coax_reactor_t *r, uint64_t conn_id, size_t len) {
+    uint32_t b = (uint32_t)((conn_id ^ (conn_id >> 32)) & (COAX_EVT_CONN_BUCKETS - 1));
+    for (coax_evt_conn_stats_t *n = r->evt_conn_buckets[b]; n; n = n->next) {
+        if (n->conn_id == conn_id) {
+            n->count++;
+            n->bytes += len;
+            return;
+        }
+    }
+    coax_evt_conn_stats_t *n = (coax_evt_conn_stats_t *)malloc(sizeof(*n));
+    if (!n) return;
+    n->conn_id = conn_id;
+    n->count = 1;
+    n->bytes = len;
+    n->next = r->evt_conn_buckets[b];
+    r->evt_conn_buckets[b] = n;
+}
+
+static void evt_conn_stats_sub(coax_reactor_t *r, uint64_t conn_id, size_t len) {
+    uint32_t b = (uint32_t)((conn_id ^ (conn_id >> 32)) & (COAX_EVT_CONN_BUCKETS - 1));
+    coax_evt_conn_stats_t **pp = &r->evt_conn_buckets[b];
+    while (*pp) {
+        coax_evt_conn_stats_t *n = *pp;
+        if (n->conn_id == conn_id) {
+            if (n->count > 0) n->count--;
+            if (n->bytes > len) n->bytes -= len; else n->bytes = 0;
+            if (n->count == 0) {
+                *pp = n->next;
+                free(n);
+            }
+            return;
+        }
+        pp = &n->next;
+    }
+}
+
+static void evt_conn_stats_clear(coax_reactor_t *r) {
+    for (uint32_t i = 0; i < COAX_EVT_CONN_BUCKETS; i++) {
+        coax_evt_conn_stats_t *n = r->evt_conn_buckets[i];
+        while (n) {
+            coax_evt_conn_stats_t *next = n->next;
+            free(n);
+            n = next;
+        }
+        r->evt_conn_buckets[i] = NULL;
+    }
+}
+
+/* Returns: 1 = pushed, 0 = global overload (caller should close with 1013 Try Again Later),
+ *         -1 = per-connection flood (caller should evict with 1008 Policy Violation). */
+static int reactor_push_event(coax_reactor_t *r, coax_event_type_t type,
+                              uint64_t conn_id, uint16_t close_code,
+                              const void *data, uint32_t len) {
+    size_t per_conn_byte_cap = r->cfg.max_pending_event_bytes / 4;
+    if (per_conn_byte_cap < 1024) per_conn_byte_cap = 1024;
+    uint32_t per_conn_count_cap = r->cfg.max_pending_events / 4;
+    if (per_conn_count_cap < 16) per_conn_count_cap = 16;
+
+    size_t offender_bytes = r->cfg.max_pending_event_bytes / 8;
+    if (offender_bytes < 1024) offender_bytes = 1024;
+    uint32_t offender_count = r->cfg.max_pending_events / 8;
+    if (offender_count < 8) offender_count = 8;
+
+    if (type == COAX_EVT_MESSAGE) {
+        coax_mutex_lock(&r->evt_mu);
+        uint32_t ccount = 0;
+        size_t cbytes = 0;
+        evt_conn_stats_get(r, conn_id, &ccount, &cbytes);
+        bool conn_over = (ccount >= per_conn_count_cap) ||
+                         (r->cfg.max_pending_event_bytes > 0 &&
+                          ((size_t)len > per_conn_byte_cap || cbytes > per_conn_byte_cap - (size_t)len));
+        bool full = (r->evt_count >= r->cfg.max_pending_events) ||
+                    (r->cfg.max_pending_event_bytes > 0 &&
+                     ((size_t)len > r->cfg.max_pending_event_bytes ||
+                      r->evt_bytes > r->cfg.max_pending_event_bytes - (size_t)len));
+        if (conn_over || full) {
+            r->dropped_events++;
+            bool is_offender = conn_over || (ccount + 1 >= offender_count) || (cbytes + (size_t)len >= offender_bytes);
+            coax_mutex_unlock(&r->evt_mu);
+            return is_offender ? -1 : 0;
+        }
+        coax_mutex_unlock(&r->evt_mu);
+    }
 
     coax_event_t *e = (coax_event_t *)calloc(1, sizeof(*e));
-    if (!e) return;
+    if (!e) return 0;
     e->type = type;
     e->conn_id = conn_id;
     e->close_code = close_code;
     e->len = len;
     if (data && len > 0) {
         e->data = (uint8_t *)malloc((size_t)len + 1);
-        if (!e->data) { free(e); return; }
+        if (!e->data) { free(e); return 0; }
         memcpy(e->data, data, len);
         e->data[len] = '\0';
     }
 
     coax_mutex_lock(&r->evt_mu);
+    if (type == COAX_EVT_MESSAGE) {
+        uint32_t ccount = 0;
+        size_t cbytes = 0;
+        evt_conn_stats_get(r, conn_id, &ccount, &cbytes);
+        bool conn_over = (ccount >= per_conn_count_cap) ||
+                         (r->cfg.max_pending_event_bytes > 0 &&
+                          ((size_t)len > per_conn_byte_cap || cbytes > per_conn_byte_cap - (size_t)len));
+        bool full = (r->evt_count >= r->cfg.max_pending_events) ||
+                    (r->cfg.max_pending_event_bytes > 0 &&
+                     ((size_t)len > r->cfg.max_pending_event_bytes ||
+                      r->evt_bytes > r->cfg.max_pending_event_bytes - (size_t)len));
+        if (conn_over || full) {
+            r->dropped_events++;
+            bool is_offender = conn_over || (ccount + 1 >= offender_count) || (cbytes + (size_t)len >= offender_bytes);
+            coax_mutex_unlock(&r->evt_mu);
+            free(e->data);
+            free(e);
+            return is_offender ? -1 : 0;
+        }
+        r->evt_bytes += (size_t)len;
+        evt_conn_stats_add(r, conn_id, (size_t)len);
+    }
     if (r->evt_tail) {
         r->evt_tail->next = e;
     } else {
@@ -127,6 +256,7 @@ static void reactor_push_event(coax_reactor_t *r, coax_event_type_t type,
     r->evt_count++;
     coax_cond_signal(&r->evt_cv);
     coax_mutex_unlock(&r->evt_mu);
+    return 1;
 }
 
 static void on_stream_empty_cb(const char *stream, size_t stream_len, void *ctx) {
@@ -135,11 +265,25 @@ static void on_stream_empty_cb(const char *stream, size_t stream_len, void *ctx)
 }
 
 static void shard_update_poll_mask(coax_shard_t *s, coax_conn_t *c) {
-    uint8_t want_w = (c->wq_head != NULL) ? 1 : 0;
-    if (want_w == c->want_write) return;
-    c->want_write = want_w;
-    uint8_t mask = COAX_EV_READ | (want_w ? COAX_EV_WRITE : 0);
+    /* Disarm READ interest once CLOSING so unread data or FIN cannot spin level-triggered pollers. */
+    uint8_t want_r = (c->state == COAX_CONN_STATE_CLOSING) ? 0 : COAX_EV_READ;
+    uint8_t want_w = (c->wq_head != NULL) ? COAX_EV_WRITE : 0;
+    uint8_t mask = want_r | want_w;
+    if (mask == c->poll_mask) return;
+    c->poll_mask = mask;
     coax_poller_mod(s->poller, c->fd, coax_conn_id_with_shard(s->idx, c), mask);
+}
+
+static void shard_begin_closing(coax_shard_t *s, coax_conn_t *c) {
+    if (c->state != COAX_CONN_STATE_CLOSING) {
+        if (c->state == COAX_CONN_STATE_OPEN) {
+            s->pool.closing_count++;
+        }
+        c->state = COAX_CONN_STATE_CLOSING;
+    }
+    if (c->closing_since_ms == 0) {
+        c->closing_since_ms = coax_monotonic_ms();
+    }
 }
 
 static void shard_teardown_conn(coax_shard_t *s, coax_conn_t *c, uint16_t code) {
@@ -159,7 +303,7 @@ static void shard_send_and_flush(coax_shard_t *s, coax_conn_t *c, coax_buf_t *bu
     if (res == 0) {
         if (c->state == COAX_CONN_STATE_CLOSING) {
             shard_teardown_conn(s, c, 1000);
-        } else if (c->want_write) {
+        } else if (c->poll_mask & COAX_EV_WRITE) {
             shard_update_poll_mask(s, c);
         }
         return;
@@ -182,18 +326,43 @@ typedef struct {
     coax_shard_t *s;
     coax_conn_t *c;
     bool closed;
+    int ping_count;
 } ws_cb_ctx_t;
 
 static void ws_on_message(void *ctx, uint8_t opcode, const uint8_t *data, size_t len) {
-    (void)opcode;
     ws_cb_ctx_t *w = (ws_cb_ctx_t *)ctx;
     if (w->closed) return;
-    reactor_push_event(w->s->parent, COAX_EVT_MESSAGE, coax_conn_id_with_shard(w->s->idx, w->c), 0, data, (uint32_t)len);
+    if (opcode != COAX_WS_OP_TEXT) {
+        /* ActionCable is a text/JSON protocol; reject binary frames (RFC 6455 1003). */
+        coax_buf_t *cf = coax_ws_frame_close_buf(1003, NULL, 0);
+        if (cf) {
+            coax_conn_send_fast(&w->s->pool, w->c, cf);
+            coax_buf_unref(cf);
+        }
+        shard_teardown_conn(w->s, w->c, 1003);
+        w->closed = true;
+        return;
+    }
+    int push_res = reactor_push_event(w->s->parent, COAX_EVT_MESSAGE,
+                                      coax_conn_id_with_shard(w->s->idx, w->c), 0, data, (uint32_t)len);
+    if (push_res <= 0) {
+        /* Never silently lose commands: 1008 for flooding offenders, 1013 (Try Again Later) on global overload. */
+        uint16_t close_code = (push_res < 0) ? 1008 : 1013;
+        coax_buf_t *cf = coax_ws_frame_close_buf(close_code, NULL, 0);
+        if (cf) {
+            coax_conn_send_fast(&w->s->pool, w->c, cf);
+            coax_buf_unref(cf);
+        }
+        shard_teardown_conn(w->s, w->c, close_code);
+        w->closed = true;
+    }
 }
 
 static void ws_on_ping(void *ctx, const uint8_t *data, size_t len) {
     ws_cb_ctx_t *w = (ws_cb_ctx_t *)ctx;
     if (w->closed) return;
+    if (w->ping_count >= COAX_MAX_PINGS_PER_WAKEUP) return;
+    w->ping_count++;
     coax_buf_t *pong = coax_ws_frame_pong_buf(data, (uint32_t)len);
     if (pong) {
         shard_send_and_flush(w->s, w->c, pong);
@@ -272,7 +441,7 @@ static void deliver_frame_cb(uint64_t conn_id, coax_buf_t *frame, void *ctx) {
 
     int res = coax_conn_send_fast(&s->pool, c, frame);
     if (res == 0) {
-        if (c->want_write) shard_update_poll_mask(s, c);
+        if (c->poll_mask & COAX_EV_WRITE) shard_update_poll_mask(s, c);
         return;
     }
     if (res == 1) {
@@ -280,7 +449,7 @@ static void deliver_frame_cb(uint64_t conn_id, coax_buf_t *frame, void *ctx) {
         return;
     }
     /* Defer teardown until coax_pubsub_broadcast finishes iterating stream groups. */
-    c->state = COAX_CONN_STATE_CLOSING;
+    shard_begin_closing(s, c);
     broadcast_defer_close(bc, coax_conn_id_with_shard(s->idx, c), (res == -2) ? 1008 : 1006);
 }
 
@@ -307,7 +476,7 @@ static void drain_each_cb(coax_conn_t *c, void *ctx) {
     drain_ctx_t *dc = (drain_ctx_t *)ctx;
     if (dc->budget == 0) return;
     dc->budget--;
-    c->state = COAX_CONN_STATE_CLOSING;
+    shard_begin_closing(dc->s, c);
     c->close_sent = 1;
     if (dc->disconnect_frame) coax_conn_enqueue(&dc->s->pool, c, dc->disconnect_frame);
     if (dc->close_frame) coax_conn_enqueue(&dc->s->pool, c, dc->close_frame);
@@ -319,8 +488,34 @@ static void drain_each_cb(coax_conn_t *c, void *ctx) {
     }
 }
 
+typedef struct {
+    coax_shard_t *s;
+    uint64_t now_ms;
+    uint32_t timeout_ms;
+} closing_timeout_ctx_t;
+
+static void closing_timeout_cb(coax_conn_t *c, void *ctx) {
+    closing_timeout_ctx_t *ct = (closing_timeout_ctx_t *)ctx;
+    if (c->wq_head == NULL ||
+        (ct->now_ms >= c->closing_since_ms &&
+         ct->now_ms - c->closing_since_ms >= ct->timeout_ms)) {
+        shard_teardown_conn(ct->s, c, 1001);
+    }
+}
+
 static void shard_tick_timers(coax_shard_t *s, uint64_t now_ms) {
     coax_reactor_t *r = s->parent;
+
+    /* Enforce hard deadline on backpressured CLOSING connections (O(0) when none are closing) */
+    if (s->pool.closing_count > 0 && now_ms - s->last_close_sweep_ms >= 250) {
+        s->last_close_sweep_ms = now_ms;
+        closing_timeout_ctx_t ct = {
+            .s = s,
+            .now_ms = now_ms,
+            .timeout_ms = r->cfg.close_timeout_ms
+        };
+        coax_conn_pool_each_closing(&s->pool, closing_timeout_cb, &ct);
+    }
 
     /* Native ActionCable 3s ping heartbeat — 1 frame shared across all connections on this shard */
     if (r->cfg.heartbeat_interval_ms > 0 &&
@@ -382,10 +577,30 @@ static void shard_update_stats(coax_shard_t *s) {
 }
 
 static void shard_process_commands(coax_shard_t *s) {
+    coax_cmd_t *head = NULL;
+    coax_cmd_t *tail = NULL;
+    size_t taken = 0;
+    size_t taken_bytes = 0;
+    bool more = false;
+
     coax_mutex_lock(&s->cmd_mu);
-    coax_cmd_t *head = s->cmd_head;
-    s->cmd_head = NULL;
-    s->cmd_tail = NULL;
+    while (s->cmd_head && taken < COAX_MAX_CMDS_PER_TICK) {
+        coax_cmd_t *cmd = s->cmd_head;
+        s->cmd_head = cmd->next;
+        if (!s->cmd_head) s->cmd_tail = NULL;
+        cmd->next = NULL;
+        if (tail) {
+            tail->next = cmd;
+        } else {
+            head = cmd;
+        }
+        tail = cmd;
+        taken++;
+        taken_bytes += cmd->bytes;
+    }
+    if (s->cmd_count >= taken) s->cmd_count -= taken; else s->cmd_count = 0;
+    if (s->cmd_bytes >= taken_bytes) s->cmd_bytes -= taken_bytes; else s->cmd_bytes = 0;
+    more = (s->cmd_head != NULL);
     coax_mutex_unlock(&s->cmd_mu);
 
     while (head) {
@@ -408,10 +623,10 @@ static void shard_process_commands(coax_shard_t *s) {
                         cid = 0;
                     } else if (res == 1) {
                         mask |= COAX_EV_WRITE;
-                        c->want_write = 1;
                     }
                 }
                 if (cid != 0) {
+                    c->poll_mask = mask;
                     if (coax_poller_add(s->poller, c->fd, cid, mask) != 0) {
                         coax_conn_free(&s->pool, c);
                         cid = 0;
@@ -441,7 +656,7 @@ static void shard_process_commands(coax_shard_t *s) {
         case CMD_CLOSE_CONN: {
             coax_conn_t *c = coax_conn_get(&s->pool, cmd->conn_id);
             if (c && c->state == COAX_CONN_STATE_OPEN) {
-                c->state = COAX_CONN_STATE_CLOSING;
+                shard_begin_closing(s, c);
                 if (!c->close_sent) {
                     c->close_sent = 1;
                     coax_buf_t *cf = coax_ws_frame_close_buf(
@@ -545,6 +760,10 @@ static void shard_process_commands(coax_shard_t *s) {
         }
         free(cmd);
     }
+
+    if (more && coax_atomic_load(&s->running)) {
+        coax_wakeup_signal(&s->wakeup);
+    }
 }
 
 static void shard_abort_pending_commands(coax_shard_t *s) {
@@ -552,6 +771,8 @@ static void shard_abort_pending_commands(coax_shard_t *s) {
     coax_cmd_t *head = s->cmd_head;
     s->cmd_head = NULL;
     s->cmd_tail = NULL;
+    s->cmd_count = 0;
+    s->cmd_bytes = 0;
     coax_mutex_unlock(&s->cmd_mu);
 
     while (head) {
@@ -586,6 +807,7 @@ static void *shard_thread_main(void *arg) {
 
     s->last_heartbeat_ms = coax_monotonic_ms();
     s->last_drain_tick_ms = s->last_heartbeat_ms;
+    s->last_close_sweep_ms = s->last_heartbeat_ms;
 
     while (coax_atomic_load(&s->running)) {
         int n = coax_poller_wait(s->poller, evs, 128, 50);
@@ -621,10 +843,10 @@ static void *shard_thread_main(void *arg) {
                 if ((evs[i].events & COAX_EV_READ) && c->state == COAX_CONN_STATE_OPEN) {
                     /* Bounded per-wakeup read budget (4 x 64 KiB = 256 KiB) so one noisy
                      * client cannot monopolize its shard thread (epoll/kqueue/poll are LT). */
+                    ws_cb_ctx_t wctx = { .s = s, .c = c, .closed = false, .ping_count = 0 };
                     for (int read_iter = 0; read_iter < 4; read_iter++) {
                         coax_ssize_t nr = coax_sock_read(c->fd, scratch, scratch_len);
                         if (nr > 0) {
-                            ws_cb_ctx_t wctx = { .s = s, .c = c, .closed = false };
                             coax_ws_err_t err = coax_ws_parser_feed(&c->parser, scratch, (size_t)nr,
                                                                     &g_ws_cbs, &wctx);
                             if (wctx.closed) break;
@@ -664,12 +886,20 @@ static void *shard_thread_main(void *arg) {
 
 /* ---- Public API ---- */
 
-static bool shard_push_cmd_if_accepting(coax_shard_t *s, coax_cmd_t *cmd) {
+static bool shard_push_cmd_bounded(coax_shard_t *s, coax_cmd_t *cmd, size_t cmd_bytes, bool enforce_limit) {
     coax_mutex_lock(&s->cmd_mu);
     if (!s->accepting) {
         coax_mutex_unlock(&s->cmd_mu);
         return false;
     }
+    if (enforce_limit &&
+        (s->cmd_count >= COAX_MAX_PENDING_CMD_COUNT ||
+         cmd_bytes > COAX_MAX_PENDING_CMD_BYTES ||
+         s->cmd_bytes > COAX_MAX_PENDING_CMD_BYTES - cmd_bytes)) {
+        coax_mutex_unlock(&s->cmd_mu);
+        return false;
+    }
+    cmd->bytes = cmd_bytes;
     cmd->next = NULL;
     if (s->cmd_tail) {
         s->cmd_tail->next = cmd;
@@ -677,22 +907,15 @@ static bool shard_push_cmd_if_accepting(coax_shard_t *s, coax_cmd_t *cmd) {
         s->cmd_head = cmd;
     }
     s->cmd_tail = cmd;
+    s->cmd_count++;
+    s->cmd_bytes += cmd_bytes;
     coax_mutex_unlock(&s->cmd_mu);
     coax_wakeup_signal(&s->wakeup);
     return true;
 }
 
-static void shard_push_cmd(coax_shard_t *s, coax_cmd_t *cmd) {
-    coax_mutex_lock(&s->cmd_mu);
-    cmd->next = NULL;
-    if (s->cmd_tail) {
-        s->cmd_tail->next = cmd;
-    } else {
-        s->cmd_head = cmd;
-    }
-    s->cmd_tail = cmd;
-    coax_mutex_unlock(&s->cmd_mu);
-    coax_wakeup_signal(&s->wakeup);
+static bool shard_push_cmd_if_accepting(coax_shard_t *s, coax_cmd_t *cmd) {
+    return shard_push_cmd_bounded(s, cmd, 0, false);
 }
 
 static coax_shard_t *shard_for_conn(coax_reactor_t *r, uint64_t conn_id) {
@@ -715,6 +938,8 @@ coax_reactor_t *coax_reactor_create(const coax_reactor_config_t *cfg) {
     if (r->cfg.max_frame_size == 0) r->cfg.max_frame_size = COAX_WS_DEFAULT_MAX_FRAME;
     if (r->cfg.heartbeat_interval_ms == 0) r->cfg.heartbeat_interval_ms = 3000;
     if (r->cfg.max_pending_events == 0) r->cfg.max_pending_events = COAX_DEFAULT_MAX_PENDING_EVENTS;
+    if (r->cfg.max_pending_event_bytes == 0) r->cfg.max_pending_event_bytes = COAX_DEFAULT_MAX_PENDING_EVENT_BYTES;
+    if (r->cfg.close_timeout_ms == 0) r->cfg.close_timeout_ms = COAX_DEFAULT_CLOSE_TIMEOUT_MS;
 
     r->shard_count = r->cfg.io_threads;
     r->shards = (coax_shard_t *)calloc(r->shard_count, sizeof(coax_shard_t));
@@ -780,6 +1005,13 @@ int coax_reactor_start(coax_reactor_t *r) {
     return 0;
 }
 
+static void shard_force_close_cb(coax_conn_t *c, void *ctx) {
+    coax_shard_t *s = (coax_shard_t *)ctx;
+    coax_poller_del(s->poller, c->fd);
+    coax_pubsub_unsubscribe_conn(&s->pubsub, c, NULL, NULL);
+    coax_conn_free(&s->pool, c);
+}
+
 void coax_reactor_stop(coax_reactor_t *r) {
     if (!r || !coax_atomic_load(&r->started)) return;
     coax_atomic_store(&r->started, 0);
@@ -794,17 +1026,39 @@ void coax_reactor_stop(coax_reactor_t *r) {
         }
     }
     for (uint32_t i = 0; i < r->shard_count; i++) {
-        if (!r->shards[i].thread_started) continue;
-        coax_thread_join(r->shards[i].thread);
-        r->shards[i].thread_started = false;
-        coax_atomic_store(&r->shards[i].running, 0);
+        if (r->shards[i].thread_started) {
+            coax_thread_join(r->shards[i].thread);
+            r->shards[i].thread_started = false;
+            coax_atomic_store(&r->shards[i].running, 0);
+        }
         shard_abort_pending_commands(&r->shards[i]);
+        /* Fully tear down remaining native sockets & subscriptions so restart is clean */
+        coax_conn_pool_each_non_free(&r->shards[i].pool, shard_force_close_cb, &r->shards[i]);
+        shard_update_stats(&r->shards[i]);
     }
 
+    coax_mutex_lock(&r->stampede_mu);
+    r->stampede.draining = false;
+    r->stampede.pending_handshakes = 0;
+    coax_mutex_unlock(&r->stampede_mu);
+
     coax_mutex_lock(&r->evt_mu);
+    coax_event_t *e = r->evt_head;
+    r->evt_head = NULL;
+    r->evt_tail = NULL;
+    r->evt_count = 0;
+    r->evt_bytes = 0;
+    evt_conn_stats_clear(r);
     r->evt_shutdown = true;
     coax_cond_broadcast(&r->evt_cv);
     coax_mutex_unlock(&r->evt_mu);
+
+    while (e) {
+        coax_event_t *next = e->next;
+        free(e->data);
+        free(e);
+        e = next;
+    }
 }
 
 void coax_reactor_destroy(coax_reactor_t *r) {
@@ -846,6 +1100,7 @@ void coax_reactor_destroy(coax_reactor_t *r) {
         free(e);
         e = next;
     }
+    evt_conn_stats_clear(r);
 
     coax_mutex_destroy(&r->stampede_mu);
     coax_mutex_destroy(&r->evt_mu);
@@ -940,7 +1195,11 @@ bool coax_reactor_send_text(coax_reactor_t *r, uint64_t conn_id, const char *dat
     cmd->type = CMD_SEND_BUF;
     cmd->conn_id = conn_id;
     cmd->buf = frame;
-    shard_push_cmd(s, cmd);
+    if (!shard_push_cmd_bounded(s, cmd, (size_t)frame->len, true)) {
+        coax_buf_unref(frame);
+        free(cmd);
+        return false;
+    }
     return true;
 }
 
@@ -964,7 +1223,11 @@ bool coax_reactor_close_conn(coax_reactor_t *r, uint64_t conn_id, uint16_t code,
             cmd->len1 = reason_len;
         }
     }
-    shard_push_cmd(s, cmd);
+    if (!shard_push_cmd_if_accepting(s, cmd)) {
+        free(cmd->str1);
+        free(cmd);
+        return false;
+    }
     return true;
 }
 
@@ -994,7 +1257,10 @@ bool coax_reactor_subscribe(coax_reactor_t *r, uint64_t conn_id,
         free(cmd->str1); free(cmd->str2); free(cmd);
         return false;
     }
-    shard_push_cmd(s, cmd);
+    if (!shard_push_cmd_if_accepting(s, cmd)) {
+        free(cmd->str1); free(cmd->str2); free(cmd);
+        return false;
+    }
     return true;
 }
 
@@ -1016,7 +1282,10 @@ bool coax_reactor_unsubscribe(coax_reactor_t *r, uint64_t conn_id,
         free(cmd->str1); free(cmd->str2); free(cmd);
         return false;
     }
-    shard_push_cmd(s, cmd);
+    if (!shard_push_cmd_if_accepting(s, cmd)) {
+        free(cmd->str1); free(cmd->str2); free(cmd);
+        return false;
+    }
     return true;
 }
 
@@ -1032,7 +1301,11 @@ bool coax_reactor_unsubscribe_ident(coax_reactor_t *r, uint64_t conn_id,
     cmd->str1 = dup_str(ident, ident_len);
     cmd->len1 = ident_len;
     if (!cmd->str1) { free(cmd); return false; }
-    shard_push_cmd(s, cmd);
+    if (!shard_push_cmd_if_accepting(s, cmd)) {
+        free(cmd->str1);
+        free(cmd);
+        return false;
+    }
     return true;
 }
 
@@ -1048,18 +1321,28 @@ bool coax_reactor_broadcast(coax_reactor_t *r,
         coax_buf_unref(pbuf);
         return false;
     }
+    size_t bbytes = (size_t)stream_len + payload_len;
+    bool all_ok = true;
     /* Fan out in parallel across all I/O reactor shards! */
     for (uint32_t i = 0; i < r->shard_count; i++) {
         coax_cmd_t *cmd = (coax_cmd_t *)calloc(1, sizeof(*cmd));
-        if (!cmd) continue;
+        if (!cmd) {
+            all_ok = false;
+            continue;
+        }
         cmd->type = CMD_BROADCAST;
         cmd->buf = coax_buf_ref(sbuf);
         cmd->buf2 = coax_buf_ref(pbuf);
-        shard_push_cmd(&r->shards[i], cmd);
+        if (!shard_push_cmd_bounded(&r->shards[i], cmd, bbytes, true)) {
+            coax_buf_unref(cmd->buf);
+            coax_buf_unref(cmd->buf2);
+            free(cmd);
+            all_ok = false;
+        }
     }
     coax_buf_unref(sbuf);
     coax_buf_unref(pbuf);
-    return true;
+    return all_ok;
 }
 
 void coax_reactor_drain(coax_reactor_t *r, uint32_t duration_ms) {
@@ -1086,6 +1369,11 @@ bool coax_reactor_pop_event(coax_reactor_t *r, coax_event_t *out, uint32_t timeo
     r->evt_head = e->next;
     if (!r->evt_head) r->evt_tail = NULL;
     if (r->evt_count > 0) r->evt_count--;
+    if (e->type == COAX_EVT_MESSAGE) {
+        if (r->evt_bytes >= (size_t)e->len) r->evt_bytes -= (size_t)e->len;
+        else r->evt_bytes = 0;
+        evt_conn_stats_sub(r, e->conn_id, (size_t)e->len);
+    }
     coax_mutex_unlock(&r->evt_mu);
 
     *out = *e;

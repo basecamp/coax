@@ -24,9 +24,12 @@ module Coax
       max_pending_handshakes
       max_subscriptions_per_connection
       max_pending_events
+      max_pending_event_bytes
       max_pending_messages_per_connection
       max_pending_bytes_per_connection
       max_pre_auth_messages
+      max_pre_auth_bytes
+      close_timeout_ms
       drain_timeout
       hibernation
       strip_env
@@ -80,9 +83,12 @@ module Coax
       @max_pending_handshakes = 10_000
       @max_subscriptions_per_connection = 1_024
       @max_pending_events = 65_536
+      @max_pending_event_bytes = 32 * 1024 * 1024
       @max_pending_messages_per_connection = 128
       @max_pending_bytes_per_connection = 4 * 1024 * 1024
       @max_pre_auth_messages = 64
+      @max_pre_auth_bytes = 64 * 1024
+      @close_timeout_ms = 5_000
       @drain_timeout = 10
       @hibernation = true
       @strip_env = true
@@ -179,6 +185,12 @@ module Coax
           end
       end
 
+      unless explicit?(:max_pending_event_bytes)
+        if mem && mem < (1024 * 1024 * 1024)
+          @max_pending_event_bytes = 16 * 1024 * 1024
+        end
+      end
+
       # 5. Rails Ractor mode (`config.ractorize = true` / `Rails.application.ractorize!`):
       #    auto-enable parallel Ractor workers and default stateless channels to Ractors.
       if ractorized
@@ -218,7 +230,9 @@ module Coax
         max_subscribes_per_sec: normalize_rate(@max_subscribes_per_sec),
         max_pending_handshakes: normalize_uint32_limit(@max_pending_handshakes),
         max_subscriptions_per_connection: normalize_uint32_limit(@max_subscriptions_per_connection),
-        max_pending_events: normalize_uint32_limit(@max_pending_events)
+        max_pending_events: normalize_uint32_limit(@max_pending_events),
+        max_pending_event_bytes: normalize_uint32_limit(@max_pending_event_bytes),
+        close_timeout_ms: @close_timeout_ms.to_i
       }
     end
 
