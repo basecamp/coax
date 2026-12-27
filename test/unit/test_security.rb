@@ -449,17 +449,72 @@ class TestSecurityHardening < Minitest::Test
     assert_includes statuses, -1
     assert_includes statuses, 503
 
+    # attach_socket also enforces connect rate limit once bucket is drained
+    s_srv_rl, s_cli_rl = UNIXSocket.pair
+    assert_nil eng.attach_socket(s_srv_rl, connection_class: SecSlowAuthConn, env: { "HTTP_X_USER_ID" => "ok" })
+    s_cli_rl.close
+
+    clients.each { |c| c.close rescue nil }
+    eng.stop
+
     # Oversized pre-auth payload (> 256 bytes) before slow connect finishes closes immediately with 1008
+    cfg2 = Coax::Configuration.new
+    cfg2.heartbeat_interval_ms = 60_000
+    cfg2.max_pre_auth_bytes = 256
+    eng2 = Coax::Engine.new(cfg2)
+    eng2.start
+
     s_srv2, s_cli2 = UNIXSocket.pair
-    eng.attach_socket(s_srv2, connection_class: SecSlowAuthConn, env: { "HTTP_X_USER_ID" => "ok" })
+    eng2.attach_socket(s_srv2, connection_class: SecSlowAuthConn, env: { "HTTP_X_USER_ID" => "ok" })
     big_msg = JSON.generate(command: "subscribe", identifier: JSON.generate(channel: "SecMainChannel", pad: "x" * 300))
     s_cli2.write(ws_client_frame(big_msg))
     assert_equal({ "__close__" => 1008 }, ws_read_json(s_cli2, timeout: 3.0))
 
     s_cli2.close
-    clients.each { |c| c.close rescue nil }
   ensure
     eng&.stop
+    eng2&.stop
+  end
+
+  def test_per_stream_ident_cap_rejects_in_ruby_and_queued_action_runs_before_close
+    cfg = Coax::Configuration.new
+    cfg.heartbeat_interval_ms = 60_000
+    eng = Coax::Engine.new(cfg)
+    eng.start
+
+    s_srv, s_cli = UNIXSocket.pair
+    eng.attach_socket(s_srv, connection_class: SecSlowAuthConn, env: { "HTTP_X_USER_ID" => "cap_stream" })
+    assert_equal({ "type" => "welcome" }, ws_read_json(s_cli, timeout: 3.0))
+
+    # First 16 distinct identifiers on the same stream confirm; 17th is cleanly rejected (not falsely confirmed)
+    16.times do |i|
+      id = JSON.generate(channel: "SecMainChannel", n: i)
+      s_cli.write(ws_client_frame(JSON.generate(command: "subscribe", identifier: id)))
+      assert_equal({ "identifier" => id, "type" => "confirm_subscription" }, ws_read_json(s_cli, timeout: 3.0))
+    end
+    id17 = JSON.generate(channel: "SecMainChannel", n: 16)
+    s_cli.write(ws_client_frame(JSON.generate(command: "subscribe", identifier: id17)))
+    assert_equal({ "identifier" => id17, "type" => "reject_subscription" }, ws_read_json(s_cli, timeout: 3.0))
+
+    # Authenticated message followed immediately by client close still runs the queued action in FIFO order
+    ran = Queue.new
+    action_chan = Class.new(Coax::ChannelBase) do
+      define_method(:record_it) { |data| ran << data["v"] }
+    end
+    Object.const_set(:SecFifoActionChannel, action_chan) unless defined?(SecFifoActionChannel)
+    fifo_id = JSON.generate(channel: "SecFifoActionChannel")
+    s_cli.write(ws_client_frame(JSON.generate(command: "subscribe", identifier: fifo_id)))
+    assert_equal({ "identifier" => fifo_id, "type" => "confirm_subscription" }, ws_read_json(s_cli, timeout: 3.0))
+
+    msg_frame = ws_client_frame(JSON.generate(command: "message", identifier: fifo_id, data: JSON.generate(action: "record_it", v: 77)))
+    close_frame = ws_client_frame([1000].pack("n"), opcode: 0x8)
+    s_cli.write(msg_frame + close_frame)
+    s_cli.close
+
+    assert_equal 77, Timeout.timeout(3.0) { ran.pop }
+  ensure
+    eng&.stop
+    Object.send(:remove_const, :SecFifoActionChannel) if defined?(SecFifoActionChannel)
   end
 
   def test_binary_frame_is_rejected_with_1003_and_invalid_handshake_rejected

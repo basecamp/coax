@@ -53,6 +53,7 @@ module Coax
   class ConnectionRecord
     MAX_PRE_AUTH_BUFFER = 64
     MAX_PRE_AUTH_BYTES = 64 * 1024
+    MAX_IDENTS_PER_STREAM = 16
 
     attr_reader :conn_id, :connection_class, :identifiers, :protocol, :server
     attr_reader :pinned_channels, :hibernated_identifiers
@@ -75,6 +76,7 @@ module Coax
       @hibernated_identifiers = {} # identifier_str => channel_class (dehydrated!)
       @sub_generations = {}       # identifier_str => Integer generation
       @next_sub_gen = 0
+      @stream_idents = {}         # stream => { identifier_str => true }
       @env_stripped = false
       @beat_connection = nil
       @state_mutex = state_mutex || Mutex.new
@@ -97,7 +99,7 @@ module Coax
 
     def enqueue_pending_message!(bytes)
       @state_mutex.synchronize do
-        return :closed if @closed || @closing_early
+        return :closed if @closed || (!@connected && @closing_early)
         max_msgs = @connected ? @max_pending_messages : @max_pre_auth_messages
         max_bytes = @connected ? @max_pending_bytes : @max_pre_auth_bytes
         if @pending_messages >= max_msgs ||
@@ -199,7 +201,7 @@ module Coax
 
     def register_channel!(identifier_str, hibernatable:, channel_class:, channel:)
       @state_mutex.synchronize do
-        return :closed if @closed || @closing_early
+        return :closed if @closed
         @next_sub_gen += 1
         @sub_generations[identifier_str] = @next_sub_gen
         if hibernatable
@@ -217,6 +219,7 @@ module Coax
     def unregister_channel!(identifier_str)
       @state_mutex.synchronize do
         @sub_generations.delete(identifier_str)
+        untrack_identifier_streams_locked(identifier_str)
         if (pinned = @pinned_channels.delete(identifier_str))
           [:pinned, pinned]
         elsif (klass = @hibernated_identifiers.delete(identifier_str))
@@ -224,6 +227,37 @@ module Coax
         else
           [:none, nil]
         end
+      end
+    end
+
+    def track_stream_subscription(stream, identifier_str)
+      @state_mutex.synchronize do
+        idents = (@stream_idents[stream] ||= {})
+        return true if idents.key?(identifier_str)
+        return false if idents.size >= MAX_IDENTS_PER_STREAM
+        idents[identifier_str] = true
+        true
+      end
+    end
+
+    def untrack_stream_subscription(stream, identifier_str)
+      @state_mutex.synchronize do
+        idents = @stream_idents[stream]
+        if idents
+          idents.delete(identifier_str)
+          @stream_idents.delete(stream) if idents.empty?
+        end
+      end
+    end
+
+    def untrack_identifier_streams(identifier_str)
+      @state_mutex.synchronize { untrack_identifier_streams_locked(identifier_str) }
+    end
+
+    def untrack_identifier_streams_locked(identifier_str)
+      @stream_idents.delete_if do |_stream, idents|
+        idents.delete(identifier_str)
+        idents.empty?
       end
     end
 
@@ -289,6 +323,7 @@ module Coax
         @pinned_channels.clear
         @hibernated_identifiers.clear
         @sub_generations.clear
+        @stream_idents.clear
         [pinned, hib]
       end
     end
@@ -297,8 +332,9 @@ module Coax
     # Returns :ready, :buffered, :overflow, or :closed.
     def gate_incoming_message(raw_json)
       @state_mutex.synchronize do
-        return :closed if @closed || @closing_early
+        return :closed if @closed
         return :ready if @connected
+        return :closed if @closing_early
         bytes = raw_json.is_a?(String) ? raw_json.bytesize : 0
         if @pre_auth_buffer.size >= @max_pre_auth_messages ||
            (@pre_auth_bytes + bytes) > @max_pre_auth_bytes

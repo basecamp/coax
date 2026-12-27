@@ -85,12 +85,14 @@ module Coax
 
       if unauthorized
         @engine.unsubscribe_identifier(record.conn_id, identifier_str)
+        record.untrack_identifier_streams(identifier_str)
         record.close(reason: "unauthorized", reconnect: false)
         return :unauthorized
       end
 
       if rejected
         @engine.unsubscribe_identifier(record.conn_id, identifier_str)
+        record.untrack_identifier_streams(identifier_str)
         if raised || !(channel.respond_to?(:subscribe_to_channel) && channel.instance_variable_get(:@reject_subscription))
           reject_subscription(record, identifier_str)
         end
@@ -106,6 +108,7 @@ module Coax
       )
       if mode == :closed
         @engine.unsubscribe_identifier(record.conn_id, identifier_str)
+        record.untrack_identifier_streams(identifier_str)
         invoke_unsubscribed(channel)
         return :closed
       end
@@ -323,6 +326,12 @@ module Coax
         raise ArgumentError, "Stream name exceeds maximum length (#{ChannelRuntime::MAX_STREAM_BYTES} bytes)"
       end
 
+      rec = @connection&.instance_variable_get(:@coax_record)
+      if rec && !rec.track_stream_subscription(stream_name, @identifier)
+        reject
+        return
+      end
+
       cb = callback || block
       default_coder = coder.nil? || (defined?(ActiveSupport::JSON) && coder == ActiveSupport::JSON)
       if cb.nil? && default_coder
@@ -331,7 +340,10 @@ module Coax
       else
         # Custom Ruby callback or coder: pin channel in Ruby for 100% compatibility
         @coax_pinned = true
-        target.subscribe_pinned(conn_id, stream_name, @identifier, cb, coder)
+        unless target.subscribe_pinned(conn_id, stream_name, @identifier, cb, coder)
+          rec&.untrack_stream_subscription(stream_name, @identifier)
+          reject
+        end
       end
     end
 
@@ -357,6 +369,8 @@ module Coax
       conn_id = instance_variable_get(:@coax_conn_id)
       return super unless target && conn_id
 
+      rec = @connection&.instance_variable_get(:@coax_record)
+      rec&.untrack_stream_subscription(broadcasting.to_s, @identifier)
       target.unsubscribe(conn_id, broadcasting.to_s, @identifier)
     end
 
@@ -368,6 +382,8 @@ module Coax
       conn_id = instance_variable_get(:@coax_conn_id)
       return super unless target && conn_id
 
+      rec = @connection&.instance_variable_get(:@coax_record)
+      rec&.untrack_identifier_streams(@identifier)
       target.unsubscribe_identifier(conn_id, @identifier)
     end
 

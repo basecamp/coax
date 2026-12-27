@@ -75,6 +75,7 @@ typedef struct coax_conn_pool {
     uint32_t free_cap;
 
     uint32_t active_count;
+    uint32_t closing_count;
     uint32_t next_slot;
     uint32_t max_write_queue_bytes;
     uint32_t max_frame_size;

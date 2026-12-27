@@ -23,7 +23,11 @@ void coax_conn_pool_destroy(coax_conn_pool_t *pool) {
                     coax_sock_close(c->fd);
                     c->fd = COAX_INVALID_SOCK;
                 }
-                c->state = COAX_CONN_STATE_FREE;
+                if (c->state == COAX_CONN_STATE_CLOSING && pool->closing_count > 0) {
+        pool->closing_count--;
+    }
+    c->state = COAX_CONN_STATE_FREE;
+    c->closing_since_ms = 0;
             }
         }
         free(slab);
@@ -115,7 +119,11 @@ void coax_conn_free(coax_conn_pool_t *pool, coax_conn_t *c) {
         c->fd = COAX_INVALID_SOCK;
     }
 
+    if (c->state == COAX_CONN_STATE_CLOSING && pool->closing_count > 0) {
+        pool->closing_count--;
+    }
     c->state = COAX_CONN_STATE_FREE;
+    c->closing_since_ms = 0;
     c->generation = (c->generation + 1U) & 0xFFFFFFU;
     if (c->generation == 0) c->generation = 1;
 

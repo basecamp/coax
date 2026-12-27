@@ -76,24 +76,14 @@ module Coax
     # Invoked when a C reactor shard or listener map transitions a stream 0 -> 1 local subscribers
     def on_stream_activated(stream)
       @mutex.synchronize do
-        prev = @stream_shard_counts.fetch(stream, 0)
-        @stream_shard_counts[stream] = prev + 1
+        @stream_shard_counts[stream] = @stream_shard_counts.fetch(stream, 0) + 1
         return if async_adapter? || @upstream_callbacks.key?(stream)
         cb = ->(payload) {
           json = payload.is_a?(String) ? payload : JSON.generate(payload)
           @engine.broadcast_raw(stream, json)
         }
-        begin
-          @adapter.subscribe(stream, cb)
-          @upstream_callbacks[stream] = cb
-        rescue StandardError
-          if prev == 0
-            @stream_shard_counts.delete(stream)
-          else
-            @stream_shard_counts[stream] = prev
-          end
-          raise
-        end
+        @adapter.subscribe(stream, cb)
+        @upstream_callbacks[stream] = cb
       end
     end
 

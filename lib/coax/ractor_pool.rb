@@ -62,6 +62,7 @@ module Coax
       @ack_thread = nil
       @in_flight_mutex = Mutex.new
       @in_flight = {}
+      @sync_ports = []
       @running = false
     end
 
@@ -166,18 +167,34 @@ module Coax
     # Drain any in-flight Ractor actions for `conn_id` before unsubscribe/close so actions
     # never run after lifecycle teardown. Zero overhead when no Ractor jobs are in flight.
     def sync_connection!(conn_id)
-      return unless @running && !@inboxes.empty?
-      pending = @in_flight_mutex.synchronize { @in_flight.fetch(conn_id, 0) }
-      return if pending <= 0
-      reply = Ractor::Port.new
-      target = @inboxes[conn_id % @inboxes.size]
-      target.send([:sync, reply]) rescue return
-      reply.receive rescue nil
+      reply = nil
+      target = nil
+      @in_flight_mutex.synchronize do
+        return unless @running && !@inboxes.empty?
+        return if @in_flight.fetch(conn_id, 0) <= 0
+        reply = Ractor::Port.new
+        @sync_ports << reply
+        target = @inboxes[conn_id % @inboxes.size]
+      end
+      begin
+        target.send([:sync, reply])
+        reply.receive
+      rescue StandardError
+        nil
+      ensure
+        @in_flight_mutex.synchronize { @sync_ports.delete(reply) }
+      end
     end
 
     def stop(timeout: 2.0)
-      return unless @running
-      @running = false
+      pending_ports = nil
+      @in_flight_mutex.synchronize do
+        return unless @running
+        @running = false
+        pending_ports = @sync_ports.dup
+        @sync_ports.clear
+      end
+      pending_ports.each { |p| p.send(:ok) rescue nil }
       @inboxes.each do |port|
         port.send(:shutdown) rescue nil
       end

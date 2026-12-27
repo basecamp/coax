@@ -234,6 +234,8 @@ module Coax
       handed_off = false
 
       begin
+        return nil unless @reactor.take_connect_token?
+
         env_snapshot = env.dup
         env_snapshot.delete("rack.hijack")
         env_snapshot.delete("rack.hijack_io")
@@ -372,7 +374,7 @@ module Coax
       listeners.each do |entry|
         begin
           rec = @conn_mutex.synchronize { @connections[entry[:conn_id]] }
-          next unless rec && !rec.closed? && rec.subscribed?(entry[:ident])
+          next unless rec && !rec.closed?
           decoded = entry[:coder] ? entry[:coder].decode(json_payload) : json_payload
           entry[:cb].call(decoded)
         rescue StandardError
@@ -587,9 +589,11 @@ module Coax
       case command
       when "subscribe"
         global_sub_rate = @config.max_subscribes_per_sec.to_f
-        per_conn_rate = global_sub_rate > 0.0 ? [global_sub_rate / 2.0, 20.0].max : 0.0
+        per_conn_rate = global_sub_rate > 0.0 ? [global_sub_rate / 2.0, 40.0].max : 0.0
+        raw_sub_cap = @config.max_subscriptions_per_connection
+        per_conn_burst = (raw_sub_cap.is_a?(Numeric) && raw_sub_cap.finite? && raw_sub_cap.to_i > 0) ? [raw_sub_cap.to_i, 128].min : 128
         mode = @channel_runtime.subscribe(record, identifier, server: record.server) do
-          record.take_subscribe_token?(per_conn_rate, 32) && @reactor.take_subscribe_token?
+          record.take_subscribe_token?(per_conn_rate, per_conn_burst) && @reactor.take_subscribe_token?
         end
         @conn_mutex.synchronize do
           @hibernated_count += 1 if mode == :hibernated
@@ -614,8 +618,10 @@ module Coax
             parsed_data = JSON.parse(data)
             action = parsed_data.is_a?(Hash) ? (parsed_data["action"] || "receive") : nil
             if action.is_a?(String) && klass.respond_to?(:coax_processable_action?) && klass.coax_processable_action?(action)
-              if @ractor_pool.dispatch(conn_id, klass.name, identifier, data, record.identifiers, action, bytes: bytes)
+              if @ractor_pool.dispatch(conn_id, klass.name, identifier, data, record.identifiers, action, bytes: bytes, channel_class: klass)
                 return :ractor
+              else
+                @channel_runtime.perform_message(record, identifier, data, server: record.server)
               end
             end
           else
