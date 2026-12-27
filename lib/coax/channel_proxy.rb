@@ -108,9 +108,11 @@ module Coax
     end
 
     def unsubscribe(record, identifier_str, server: nil)
+      kind, target = record.unregister_channel!(identifier_str)
+      return :none if kind == :none
+
       @engine.unsubscribe_identifier(record.conn_id, identifier_str)
 
-      kind, target = record.unregister_channel!(identifier_str)
       if kind == :pinned
         invoke_unsubscribed(target)
       elsif kind == :hibernated

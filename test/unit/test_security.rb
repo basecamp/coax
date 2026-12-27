@@ -264,4 +264,119 @@ class TestSecurityHardening < Minitest::Test
   ensure
     eng&.stop
   end
+
+  def test_client_cannot_unsubscribe_from_internal_disconnect_channel
+    cfg = Coax::Configuration.new
+    cfg.heartbeat_interval_ms = 60_000
+    eng = Coax::Engine.new(cfg)
+    eng.start
+
+    s_srv, s_cli = UNIXSocket.pair
+    conn_id = eng.attach_socket(s_srv, connection_class: SecSlowAuthConn, env: { "HTTP_X_USER_ID" => "user_42" })
+    assert_equal({ "type" => "welcome" }, ws_read_json(s_cli, timeout: 3.0))
+
+    ident = JSON.generate(channel: "SecMainChannel")
+    s_cli.write(ws_client_frame(JSON.generate(command: "subscribe", identifier: ident)))
+    assert_equal({ "identifier" => ident, "type" => "confirm_subscription" }, ws_read_json(s_cli, timeout: 3.0))
+
+    # Attempt to unsubscribe internal/unsubscribed identifiers
+    ["__coax_internal__", "action_cable/user_42", JSON.generate(channel: "OtherChannel")].each do |bad_ident|
+      s_cli.write(ws_client_frame(JSON.generate(command: "unsubscribe", identifier: bad_ident)))
+    end
+
+    # Synchronize by confirming a subsequent message on the subscribed channel is processed
+    s_cli.write(ws_client_frame(JSON.generate(
+      command: "message", identifier: ident, data: JSON.generate(action: "safe_ping")
+    )))
+    assert_equal({ "pong" => true, "user" => "user_42" }, ws_read_json(s_cli, timeout: 3.0)["message"])
+
+    # Direct unsubscribe_identifier calls also cannot remove the internal disconnect listener
+    eng.unsubscribe_identifier(conn_id, "__coax_internal__")
+    eng.unsubscribe_identifier(conn_id, "action_cable/user_42")
+
+    # Server-initiated disconnect must still close the connection
+    eng.broadcast("action_cable/user_42", JSON.generate(type: "disconnect", reconnect: false))
+    disc = ws_read_json(s_cli, timeout: 3.0)
+    assert_equal "disconnect", disc["type"]
+    assert_equal "remote", disc["reason"]
+    assert_equal false, disc["reconnect"]
+
+    s_cli.close
+  ensure
+    eng&.stop
+  end
+
+  def test_unsubscribe_ignores_unsubscribed_identifier_and_cleans_up_internal_on_close
+    adapter = Class.new do
+      attr_reader :subscribed_streams, :unsubscribed_streams
+
+      def initialize
+        @mutex = Mutex.new
+        @callbacks = {}
+        @subscribed_streams = []
+        @unsubscribed_streams = []
+      end
+
+      def subscribe(stream, callback)
+        @mutex.synchronize do
+          @subscribed_streams << stream
+          (@callbacks[stream] ||= []) << callback
+        end
+      end
+
+      def unsubscribe(stream, callback)
+        @mutex.synchronize do
+          @unsubscribed_streams << stream
+          @callbacks[stream]&.delete(callback)
+        end
+      end
+
+      def broadcast(stream, payload)
+        cbs = @mutex.synchronize { (@callbacks[stream] || []).dup }
+        cbs.each { |cb| cb.call(payload) }
+      end
+    end.new
+
+    cfg = Coax::Configuration.new
+    cfg.heartbeat_interval_ms = 60_000
+    eng = Coax::Engine.new(cfg, pubsub_adapter: adapter)
+    eng.start
+
+    s_srv, s_cli = UNIXSocket.pair
+    eng.attach_socket(s_srv, connection_class: SecSlowAuthConn, env: { "HTTP_X_USER_ID" => "user_99" })
+    assert_equal({ "type" => "welcome" }, ws_read_json(s_cli, timeout: 3.0))
+
+    assert_includes adapter.subscribed_streams, "action_cable/user_99"
+
+    # Unsubscribing an identifier the client never subscribed to must not call unsubscribe_identifier
+    unsub_calls = []
+    eng.define_singleton_method(:unsubscribe_identifier) do |cid, ident|
+      unsub_calls << [cid, ident]
+      super(cid, ident)
+    end
+
+    ident = JSON.generate(channel: "SecMainChannel")
+    s_cli.write(ws_client_frame(JSON.generate(command: "subscribe", identifier: ident)))
+    assert_equal({ "identifier" => ident, "type" => "confirm_subscription" }, ws_read_json(s_cli, timeout: 3.0))
+
+    s_cli.write(ws_client_frame(JSON.generate(command: "unsubscribe", identifier: "__coax_internal__")))
+    s_cli.write(ws_client_frame(JSON.generate(command: "unsubscribe", identifier: JSON.generate(channel: "NeverSubscribed"))))
+    s_cli.write(ws_client_frame(JSON.generate(
+      command: "message", identifier: ident, data: JSON.generate(action: "safe_ping")
+    )))
+    assert_equal({ "pong" => true, "user" => "user_99" }, ws_read_json(s_cli, timeout: 3.0)["message"])
+
+    assert_empty unsub_calls
+    refute_includes adapter.unsubscribed_streams, "action_cable/user_99"
+
+    # Closing the connection deactivates the upstream internal channel subscription
+    s_cli.close
+    deadline = Process.clock_gettime(Process::CLOCK_MONOTONIC) + 3.0
+    until adapter.unsubscribed_streams.include?("action_cable/user_99")
+      flunk "Expected internal channel stream to deactivate on close" if Process.clock_gettime(Process::CLOCK_MONOTONIC) > deadline
+      sleep 0.01
+    end
+  ensure
+    eng&.stop
+  end
 end
