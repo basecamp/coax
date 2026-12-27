@@ -82,11 +82,12 @@ typedef struct coax_shard {
     coax_stats_t stats;
 } coax_shard_t;
 
-typedef struct coax_evt_conn_bytes {
+typedef struct coax_evt_conn_stats {
     uint64_t conn_id;
+    uint32_t count;
     size_t bytes;
-    struct coax_evt_conn_bytes *next;
-} coax_evt_conn_bytes_t;
+    struct coax_evt_conn_stats *next;
+} coax_evt_conn_stats_t;
 
 #define COAX_EVT_CONN_BUCKETS 256U
 
@@ -108,46 +109,51 @@ struct coax_reactor {
     coax_event_t *evt_tail;
     uint32_t evt_count;
     size_t evt_bytes;
-    coax_evt_conn_bytes_t *evt_conn_buckets[COAX_EVT_CONN_BUCKETS];
+    coax_evt_conn_stats_t *evt_conn_buckets[COAX_EVT_CONN_BUCKETS];
     uint64_t dropped_events;
     bool evt_shutdown;
 };
 
-static size_t evt_conn_bytes_get(const coax_reactor_t *r, uint64_t conn_id) {
+static void evt_conn_stats_get(const coax_reactor_t *r, uint64_t conn_id, uint32_t *out_count, size_t *out_bytes) {
     uint32_t b = (uint32_t)((conn_id ^ (conn_id >> 32)) & (COAX_EVT_CONN_BUCKETS - 1));
-    for (coax_evt_conn_bytes_t *n = r->evt_conn_buckets[b]; n; n = n->next) {
-        if (n->conn_id == conn_id) return n->bytes;
+    for (coax_evt_conn_stats_t *n = r->evt_conn_buckets[b]; n; n = n->next) {
+        if (n->conn_id == conn_id) {
+            *out_count = n->count;
+            *out_bytes = n->bytes;
+            return;
+        }
     }
-    return 0;
+    *out_count = 0;
+    *out_bytes = 0;
 }
 
-static void evt_conn_bytes_add(coax_reactor_t *r, uint64_t conn_id, size_t len) {
-    if (len == 0) return;
+static void evt_conn_stats_add(coax_reactor_t *r, uint64_t conn_id, size_t len) {
     uint32_t b = (uint32_t)((conn_id ^ (conn_id >> 32)) & (COAX_EVT_CONN_BUCKETS - 1));
-    for (coax_evt_conn_bytes_t *n = r->evt_conn_buckets[b]; n; n = n->next) {
+    for (coax_evt_conn_stats_t *n = r->evt_conn_buckets[b]; n; n = n->next) {
         if (n->conn_id == conn_id) {
+            n->count++;
             n->bytes += len;
             return;
         }
     }
-    coax_evt_conn_bytes_t *n = (coax_evt_conn_bytes_t *)malloc(sizeof(*n));
+    coax_evt_conn_stats_t *n = (coax_evt_conn_stats_t *)malloc(sizeof(*n));
     if (!n) return;
     n->conn_id = conn_id;
+    n->count = 1;
     n->bytes = len;
     n->next = r->evt_conn_buckets[b];
     r->evt_conn_buckets[b] = n;
 }
 
-static void evt_conn_bytes_sub(coax_reactor_t *r, uint64_t conn_id, size_t len) {
-    if (len == 0) return;
+static void evt_conn_stats_sub(coax_reactor_t *r, uint64_t conn_id, size_t len) {
     uint32_t b = (uint32_t)((conn_id ^ (conn_id >> 32)) & (COAX_EVT_CONN_BUCKETS - 1));
-    coax_evt_conn_bytes_t **pp = &r->evt_conn_buckets[b];
+    coax_evt_conn_stats_t **pp = &r->evt_conn_buckets[b];
     while (*pp) {
-        coax_evt_conn_bytes_t *n = *pp;
+        coax_evt_conn_stats_t *n = *pp;
         if (n->conn_id == conn_id) {
-            if (n->bytes > len) {
-                n->bytes -= len;
-            } else {
+            if (n->count > 0) n->count--;
+            if (n->bytes > len) n->bytes -= len; else n->bytes = 0;
+            if (n->count == 0) {
                 *pp = n->next;
                 free(n);
             }
@@ -157,11 +163,11 @@ static void evt_conn_bytes_sub(coax_reactor_t *r, uint64_t conn_id, size_t len) 
     }
 }
 
-static void evt_conn_bytes_clear(coax_reactor_t *r) {
+static void evt_conn_stats_clear(coax_reactor_t *r) {
     for (uint32_t i = 0; i < COAX_EVT_CONN_BUCKETS; i++) {
-        coax_evt_conn_bytes_t *n = r->evt_conn_buckets[i];
+        coax_evt_conn_stats_t *n = r->evt_conn_buckets[i];
         while (n) {
-            coax_evt_conn_bytes_t *next = n->next;
+            coax_evt_conn_stats_t *next = n->next;
             free(n);
             n = next;
         }
@@ -169,24 +175,36 @@ static void evt_conn_bytes_clear(coax_reactor_t *r) {
     }
 }
 
-/* Returns: 1 = pushed, 0 = dropped (queue full, connection is not the offender),
- *         -1 = dropped and this connection is flooding the queue (caller should evict). */
+/* Returns: 1 = pushed, 0 = global overload (caller should close with 1013 Try Again Later),
+ *         -1 = per-connection flood (caller should evict with 1008 Policy Violation). */
 static int reactor_push_event(coax_reactor_t *r, coax_event_type_t type,
                               uint64_t conn_id, uint16_t close_code,
                               const void *data, uint32_t len) {
-    size_t offender_threshold = r->cfg.max_pending_event_bytes / 4;
-    if (offender_threshold < 1024) offender_threshold = 1024;
+    size_t per_conn_byte_cap = r->cfg.max_pending_event_bytes / 4;
+    if (per_conn_byte_cap < 1024) per_conn_byte_cap = 1024;
+    uint32_t per_conn_count_cap = r->cfg.max_pending_events / 4;
+    if (per_conn_count_cap < 16) per_conn_count_cap = 16;
+
+    size_t offender_bytes = r->cfg.max_pending_event_bytes / 8;
+    if (offender_bytes < 1024) offender_bytes = 1024;
+    uint32_t offender_count = r->cfg.max_pending_events / 8;
+    if (offender_count < 8) offender_count = 8;
 
     if (type == COAX_EVT_MESSAGE) {
         coax_mutex_lock(&r->evt_mu);
+        uint32_t ccount = 0;
+        size_t cbytes = 0;
+        evt_conn_stats_get(r, conn_id, &ccount, &cbytes);
+        bool conn_over = (ccount >= per_conn_count_cap) ||
+                         (r->cfg.max_pending_event_bytes > 0 &&
+                          ((size_t)len > per_conn_byte_cap || cbytes > per_conn_byte_cap - (size_t)len));
         bool full = (r->evt_count >= r->cfg.max_pending_events) ||
                     (r->cfg.max_pending_event_bytes > 0 &&
                      ((size_t)len > r->cfg.max_pending_event_bytes ||
                       r->evt_bytes > r->cfg.max_pending_event_bytes - (size_t)len));
-        if (full) {
+        if (conn_over || full) {
             r->dropped_events++;
-            size_t cbytes = evt_conn_bytes_get(r, conn_id);
-            bool is_offender = (cbytes + (size_t)len >= offender_threshold);
+            bool is_offender = conn_over || (ccount + 1 >= offender_count) || (cbytes + (size_t)len >= offender_bytes);
             coax_mutex_unlock(&r->evt_mu);
             return is_offender ? -1 : 0;
         }
@@ -208,21 +226,26 @@ static int reactor_push_event(coax_reactor_t *r, coax_event_type_t type,
 
     coax_mutex_lock(&r->evt_mu);
     if (type == COAX_EVT_MESSAGE) {
+        uint32_t ccount = 0;
+        size_t cbytes = 0;
+        evt_conn_stats_get(r, conn_id, &ccount, &cbytes);
+        bool conn_over = (ccount >= per_conn_count_cap) ||
+                         (r->cfg.max_pending_event_bytes > 0 &&
+                          ((size_t)len > per_conn_byte_cap || cbytes > per_conn_byte_cap - (size_t)len));
         bool full = (r->evt_count >= r->cfg.max_pending_events) ||
                     (r->cfg.max_pending_event_bytes > 0 &&
                      ((size_t)len > r->cfg.max_pending_event_bytes ||
                       r->evt_bytes > r->cfg.max_pending_event_bytes - (size_t)len));
-        if (full) {
+        if (conn_over || full) {
             r->dropped_events++;
-            size_t cbytes = evt_conn_bytes_get(r, conn_id);
-            bool is_offender = (cbytes + (size_t)len >= offender_threshold);
+            bool is_offender = conn_over || (ccount + 1 >= offender_count) || (cbytes + (size_t)len >= offender_bytes);
             coax_mutex_unlock(&r->evt_mu);
             free(e->data);
             free(e);
             return is_offender ? -1 : 0;
         }
         r->evt_bytes += (size_t)len;
-        evt_conn_bytes_add(r, conn_id, (size_t)len);
+        evt_conn_stats_add(r, conn_id, (size_t)len);
     }
     if (r->evt_tail) {
         r->evt_tail->next = e;
@@ -322,14 +345,15 @@ static void ws_on_message(void *ctx, uint8_t opcode, const uint8_t *data, size_t
     }
     int push_res = reactor_push_event(w->s->parent, COAX_EVT_MESSAGE,
                                       coax_conn_id_with_shard(w->s->idx, w->c), 0, data, (uint32_t)len);
-    if (push_res < 0) {
-        /* This connection is flooding the event queue: evict with 1008 instead of starving peers. */
-        coax_buf_t *cf = coax_ws_frame_close_buf(1008, NULL, 0);
+    if (push_res <= 0) {
+        /* Never silently lose commands: 1008 for flooding offenders, 1013 (Try Again Later) on global overload. */
+        uint16_t close_code = (push_res < 0) ? 1008 : 1013;
+        coax_buf_t *cf = coax_ws_frame_close_buf(close_code, NULL, 0);
         if (cf) {
             coax_conn_send_fast(&w->s->pool, w->c, cf);
             coax_buf_unref(cf);
         }
-        shard_teardown_conn(w->s, w->c, 1008);
+        shard_teardown_conn(w->s, w->c, close_code);
         w->closed = true;
     }
 }
@@ -1024,7 +1048,7 @@ void coax_reactor_stop(coax_reactor_t *r) {
     r->evt_tail = NULL;
     r->evt_count = 0;
     r->evt_bytes = 0;
-    evt_conn_bytes_clear(r);
+    evt_conn_stats_clear(r);
     r->evt_shutdown = true;
     coax_cond_broadcast(&r->evt_cv);
     coax_mutex_unlock(&r->evt_mu);
@@ -1076,7 +1100,7 @@ void coax_reactor_destroy(coax_reactor_t *r) {
         free(e);
         e = next;
     }
-    evt_conn_bytes_clear(r);
+    evt_conn_stats_clear(r);
 
     coax_mutex_destroy(&r->stampede_mu);
     coax_mutex_destroy(&r->evt_mu);
@@ -1348,7 +1372,7 @@ bool coax_reactor_pop_event(coax_reactor_t *r, coax_event_t *out, uint32_t timeo
     if (e->type == COAX_EVT_MESSAGE) {
         if (r->evt_bytes >= (size_t)e->len) r->evt_bytes -= (size_t)e->len;
         else r->evt_bytes = 0;
-        evt_conn_bytes_sub(r, e->conn_id, (size_t)e->len);
+        evt_conn_stats_sub(r, e->conn_id, (size_t)e->len);
     }
     coax_mutex_unlock(&r->evt_mu);
 

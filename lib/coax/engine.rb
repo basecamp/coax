@@ -207,6 +207,7 @@ module Coax
               max_pre_auth_bytes: @config.max_pre_auth_bytes,
               max_pending_messages: @config.max_pending_messages_per_connection,
               max_pending_bytes: @config.max_pending_bytes_per_connection,
+              max_subscriptions: @config.max_subscriptions_per_connection,
               state_mutex: @gate_mutexes[conn_id & 15]
             )
             @connections[conn_id] = record
@@ -257,6 +258,7 @@ module Coax
               max_pre_auth_bytes: @config.max_pre_auth_bytes,
               max_pending_messages: @config.max_pending_messages_per_connection,
               max_pending_bytes: @config.max_pending_bytes_per_connection,
+              max_subscriptions: @config.max_subscriptions_per_connection,
               state_mutex: @gate_mutexes[conn_id & 15]
             )
             @connections[conn_id] = record
@@ -304,7 +306,8 @@ module Coax
         list = (@pinned_listeners[stream] ||= [])
         existing_idx = list.index { |e| e[:conn_id] == conn_id && e[:ident] == identifier }
         if existing_idx
-          list[existing_idx] = { conn_id: conn_id, ident: identifier, cb: callback, coder: coder }
+          list[existing_idx][:active] = false
+          list[existing_idx] = { conn_id: conn_id, ident: identifier, cb: callback, coder: coder, active: true }
           return true
         end
 
@@ -315,7 +318,7 @@ module Coax
         end
 
         activated = list.empty?
-        list << { conn_id: conn_id, ident: identifier, cb: callback, coder: coder }
+        list << { conn_id: conn_id, ident: identifier, cb: callback, coder: coder, active: true }
         conn_streams[stream] = conn_streams.fetch(stream, 0) + 1
         @has_pinned_listeners = true
       end
@@ -373,6 +376,7 @@ module Coax
 
       listeners.each do |entry|
         begin
+          next unless entry[:active]
           rec = @conn_mutex.synchronize { @connections[entry[:conn_id]] }
           next unless rec && !rec.closed?
           decoded = entry[:coder] ? entry[:coder].decode(json_payload) : json_payload
@@ -720,7 +724,14 @@ module Coax
         list = @pinned_listeners.fetch(stream, nil)
         if list
           before = list.size
-          list.reject! { |e| e[:conn_id] == conn_id && e[:ident] == identifier }
+          list.reject! do |e|
+            if e[:conn_id] == conn_id && e[:ident] == identifier
+              e[:active] = false
+              true
+            else
+              false
+            end
+          end
           removed_count = before - list.size
           if removed_count > 0
             if (conn_streams = @pinned_by_conn[conn_id])
@@ -749,7 +760,14 @@ module Coax
           list = @pinned_listeners.fetch(stream, nil)
           next unless list
           before = list.size
-          list.reject! { |e| e[:conn_id] == conn_id && e[:ident] == identifier }
+          list.reject! do |e|
+            if e[:conn_id] == conn_id && e[:ident] == identifier
+              e[:active] = false
+              true
+            else
+              false
+            end
+          end
           removed_count = before - list.size
           next if removed_count == 0
           rem = conn_streams.fetch(stream, 0) - removed_count
@@ -794,7 +812,14 @@ module Coax
         conn_streams.each_key do |stream|
           list = @pinned_listeners.fetch(stream, nil)
           next unless list
-          removed = list.reject! { |e| e[:conn_id] == conn_id }
+          removed = list.reject! do |e|
+            if e[:conn_id] == conn_id
+              e[:active] = false
+              true
+            else
+              false
+            end
+          end
           if removed && list.empty?
             @pinned_listeners.delete(stream)
             deactivated_streams << stream

@@ -187,14 +187,10 @@ module Coax
     end
 
     def stop(timeout: 2.0)
-      pending_ports = nil
       @in_flight_mutex.synchronize do
         return unless @running
         @running = false
-        pending_ports = @sync_ports.dup
-        @sync_ports.clear
       end
-      pending_ports.each { |p| p.send(:ok) rescue nil }
       @inboxes.each do |port|
         port.send(:shutdown) rescue nil
       end
@@ -202,6 +198,13 @@ module Coax
         @ractors.each { |r| r.join rescue nil }
       end
       joiner.join(timeout)
+      # Only wake remaining sync waiters after Ractors finish (or hit join timeout)
+      pending_ports = @in_flight_mutex.synchronize do
+        ports = @sync_ports.dup
+        @sync_ports.clear
+        ports
+      end
+      pending_ports.each { |p| p.send(:ok) rescue nil }
       @ack_port&.send(:shutdown) rescue nil
       @ack_thread&.join(1.0)
       @ack_thread = nil

@@ -64,6 +64,7 @@ module Coax
                    max_pre_auth_bytes: MAX_PRE_AUTH_BYTES,
                    max_pending_messages: 128,
                    max_pending_bytes: 4 * 1024 * 1024,
+                   max_subscriptions: 1_024,
                    state_mutex: nil)
       @conn_id = conn_id
       @engine = engine
@@ -77,6 +78,8 @@ module Coax
       @sub_generations = {}       # identifier_str => Integer generation
       @next_sub_gen = 0
       @stream_idents = {}         # stream => { identifier_str => true }
+      @total_stream_subs = 0
+      @max_subscriptions = (max_subscriptions.is_a?(Numeric) && max_subscriptions.finite? && max_subscriptions.to_i > 0) ? max_subscriptions.to_i : 0
       @env_stripped = false
       @beat_connection = nil
       @state_mutex = state_mutex || Mutex.new
@@ -232,10 +235,12 @@ module Coax
 
     def track_stream_subscription(stream, identifier_str)
       @state_mutex.synchronize do
-        idents = (@stream_idents[stream] ||= {})
-        return true if idents.key?(identifier_str)
-        return false if idents.size >= MAX_IDENTS_PER_STREAM
-        idents[identifier_str] = true
+        idents = @stream_idents[stream]
+        return true if idents && idents.key?(identifier_str)
+        return false if idents && idents.size >= MAX_IDENTS_PER_STREAM
+        return false if @max_subscriptions > 0 && @total_stream_subs >= @max_subscriptions
+        (@stream_idents[stream] ||= {})[identifier_str] = true
+        @total_stream_subs += 1
         true
       end
     end
@@ -243,8 +248,8 @@ module Coax
     def untrack_stream_subscription(stream, identifier_str)
       @state_mutex.synchronize do
         idents = @stream_idents[stream]
-        if idents
-          idents.delete(identifier_str)
+        if idents && idents.delete(identifier_str)
+          @total_stream_subs -= 1 if @total_stream_subs > 0
           @stream_idents.delete(stream) if idents.empty?
         end
       end
@@ -256,7 +261,9 @@ module Coax
 
     def untrack_identifier_streams_locked(identifier_str)
       @stream_idents.delete_if do |_stream, idents|
-        idents.delete(identifier_str)
+        if idents.delete(identifier_str)
+          @total_stream_subs -= 1 if @total_stream_subs > 0
+        end
         idents.empty?
       end
     end
@@ -324,6 +331,7 @@ module Coax
         @hibernated_identifiers.clear
         @sub_generations.clear
         @stream_idents.clear
+        @total_stream_subs = 0
         [pinned, hib]
       end
     end
