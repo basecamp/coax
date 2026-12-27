@@ -31,6 +31,10 @@ module Coax
       @pinned_listeners = {} # stream => [{conn_id:, ident:, cb:, coder:}]
       @has_pinned_listeners = false
 
+      @internal_mutex = Mutex.new
+      @internal_listeners = {} # stream => [{conn_id:, cb:}]
+      @has_internal_listeners = false
+
       worker_count = [@config.worker_threads.to_i, 1].max
       @worker_queues = Array.new(worker_count) { Thread::Queue.new }
       @workers = []
@@ -103,6 +107,10 @@ module Coax
       @pinned_mutex.synchronize do
         @pinned_listeners.clear
         @has_pinned_listeners = false
+      end
+      @internal_mutex.synchronize do
+        @internal_listeners.clear
+        @has_internal_listeners = false
       end
     end
 
@@ -265,7 +273,7 @@ module Coax
     end
 
     def subscribe_internal_channel(record, stream_name)
-      return if stream_name.nil? || stream_name.empty?
+      return if stream_name.nil? || stream_name.empty? || record.closed?
       cb = ->(raw) {
         data = raw.is_a?(String) ? JSON.parse(raw) : raw
         if data.is_a?(Hash) && data["type"] == "disconnect"
@@ -273,12 +281,34 @@ module Coax
           record.close(reason: "remote", reconnect: reconnect)
         end
       }
-      subscribe_pinned(record.conn_id, stream_name, "__coax_internal__", cb, nil)
+      activated = false
+      @internal_mutex.synchronize do
+        list = (@internal_listeners[stream_name] ||= [])
+        activated = list.empty?
+        list << { conn_id: record.conn_id, cb: cb }
+        @has_internal_listeners = true
+      end
+      @adapter_bridge.on_stream_activated(stream_name) if activated
     end
 
-    # Zero-copy native C broadcast + optional pinned Ruby callbacks
+    # Zero-copy native C broadcast + optional internal/pinned Ruby callbacks
     def broadcast_raw(stream, json_payload)
       @reactor.broadcast(stream, json_payload)
+
+      if @has_internal_listeners
+        internal = @internal_mutex.synchronize do
+          list = @internal_listeners[stream]
+          list ? list.dup : nil
+        end
+        internal&.each do |entry|
+          begin
+            entry[:cb].call(json_payload)
+          rescue StandardError
+            nil
+          end
+        end
+      end
+
       return unless @has_pinned_listeners
 
       listeners = @pinned_mutex.synchronize do
@@ -526,6 +556,7 @@ module Coax
 
       should_disconnect = record.mark_closed_for_teardown!
 
+      remove_all_internal_listeners_for_conn(conn_id)
       remove_all_pinned_listeners_for_conn(conn_id)
       hib_n, pin_n = @channel_runtime.teardown_connection(record)
 
@@ -603,6 +634,21 @@ module Coax
         end
         deactivated_streams.each { |s| @pinned_listeners.delete(s) }
         @has_pinned_listeners = !@pinned_listeners.empty?
+      end
+      deactivated_streams.each { |s| @adapter_bridge.on_stream_deactivated(s) }
+    end
+
+    def remove_all_internal_listeners_for_conn(conn_id)
+      deactivated_streams = []
+      @internal_mutex.synchronize do
+        @internal_listeners.each do |stream, list|
+          removed = list.reject! { |e| e[:conn_id] == conn_id }
+          if removed && list.empty?
+            deactivated_streams << stream
+          end
+        end
+        deactivated_streams.each { |s| @internal_listeners.delete(s) }
+        @has_internal_listeners = !@internal_listeners.empty?
       end
       deactivated_streams.each { |s| @adapter_bridge.on_stream_deactivated(s) }
     end
